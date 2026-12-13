@@ -128,6 +128,7 @@ pub struct ImportOptions {
     pub patterns: Patterns,
     pub bars: u32,
     /// Whether the file's tempo map becomes the project's: yes unless the notes go into a pattern.
+    /// A file with no tempo event leaves a project it is added to at its own tempo (and gives a new one 120).
     pub tempo: Option<bool>,
     /// The grid note starts are moved to, in ticks; 0 leaves them.
     pub quantize: u32,
@@ -1219,8 +1220,9 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
     }
 
     // The tempo map: the project's tempo is the file's first, and a file that changes its tempo
-    // gets a curve of steps, as a file's tempo changes are.
-    if o.tempo.unwrap_or(true) {
+    // gets a curve of steps, as a file's tempo changes are. A file with no tempo at all plays at
+    // 120 on its own, as a new project for it does; a project it is added to keeps its own.
+    if o.tempo.unwrap_or(true) && (new || !smf.tempos.is_empty()) {
         let mut map: Vec<(u32, f32)> = smf.tempos.iter().map(|t| (t.tick.min(MAX_TICK), tempo_of(t.bpm))).collect();
         if smf.tempos.iter().any(|t| !(f64::from(TEMPO_RANGE.0)..=f64::from(TEMPO_RANGE.1)).contains(&t.bpm)) {
             r.warn(format!("a tempo outside {} to {} BPM was brought into that range", TEMPO_RANGE.0, TEMPO_RANGE.1));

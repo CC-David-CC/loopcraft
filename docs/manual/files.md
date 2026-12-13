@@ -126,7 +126,7 @@ click on a MIDI file in the browser shows the same line in the hint bar.)
 | Import as | New project, Add to project, Into pattern | A new project replaces the open one (it asks first when there is unsaved work) and opens in song mode. Add to project keeps everything and adds channels, patterns and clips. Into pattern adds only notes: to the selected channel, in the selected pattern. The dialog opens on New project when the open project has no notes and no clips |
 | Channels | Auto, By track, By channel, Merged | What becomes a channel: each track of the file, each MIDI channel, or all of it as one. Auto goes by track, and by channel for a file that is a single track (format 0) |
 | Patterns | One, 4 bars, 8 bars, 16 bars, Markers | One pattern for the whole file; or one every so many bars, where stretches that hold the same notes share a pattern; or one from each marker of the file to the next. Either way clips are laid on a free playlist track so that the song plays as the file does |
-| Tempo | on, off | On takes the file's tempo. A file that changes tempo also gets a tempo automation clip that steps as the file does |
+| Tempo | on, off | On takes the file's tempo. A file that changes tempo also gets a tempo automation clip that steps as the file does. A file with no tempo at all leaves a project it is added to at its own tempo; a new project for it is at 120 BPM, as the file plays on its own |
 | Quantize | Off, 1/64, 1/32, 1/16, 1/8 | Moves the start of every note to the nearest line of that grid |
 | Take | All parts, or one of them | Into pattern only, for a file of more than one import part (tracks or channels, as Channels splits it): click to go round them |
 
@@ -150,7 +150,7 @@ What becomes of what is in a MIDI file:
 | Volume (controller 7) and expression (11) | The channel's level is the volume set up to the first note (else the default) times the expression. When either changes later, a "*channel* volume" automation clip of steps follows it. Expression starts fully open and changes only where the file changes it |
 | Pan (controller 10) | The channel's pan is the value set up to the first note (else the centre), and later changes become a "*channel* pan" automation clip of steps |
 | Modulation (controller 1) | An automation clip of steps on the parameter the wheel plainly moves: the Wavetable's LFO depth or the String Ensemble's vibrato depth. It starts at rest. Other instruments have no target, so it is dropped and counted |
-| Tempo changes | The project's tempo (the first) and, when there are more, a tempo automation clip of steps |
+| Tempo changes | The project's tempo (the first) and, when there are more, a tempo automation clip of steps. With none, a new project is at 120 BPM and a project the file is added to keeps its tempo |
 | Time signature | The project's, in a new project; added to an existing project, the file does not change the signature it starts in. Each later change becomes a [signature change](playlist.md#tempo-and-time-signature) of the song. One that is not on a bar line counts from the next bar line; one a project cannot keep (more than 32 beats, or a 64th-note beat) is dropped and counted |
 | Markers and cue points | Playlist markers |
 | Pitch bend, other controllers, channel pressure, later program changes | Dropped, and counted in the report |
