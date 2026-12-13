@@ -36,7 +36,8 @@ With Draw, Paint or Select, the pointer over a note's right edge turns into a le
 it to change the note's length. The new length shows see-through, ending on the grid line nearest
 the pointer, until you let go. A selected note takes the whole selection with it, every note longer
 or shorter by as much, and no note gets shorter than one grid cell (<kbd>Alt</kbd> ignores snap). Let
-go where you began and nothing changes. The whole drag is one undo step.
+go on the grid line you began on, or press <kbd>Esc</kbd>, and nothing changes. The whole drag is one
+undo step.
 
 Click a key at the left to hear it.
 

@@ -25,9 +25,6 @@ const TOOLS_H: f32 = 26.0;
 const RULER_H: f32 = 18.0;
 const VEL_H: f32 = 64.0;
 const EDGE: f32 = 5.0;
-/// How close (left or right) a resize drag's release must be to where the drag began to count as
-/// no change.
-const RESIZE_SLOP: f32 = 4.0;
 const WHITE_KEY: Color32 = Color32::from_rgb(214, 220, 224);
 const BLACK_KEY: Color32 = Color32::from_rgb(40, 48, 54);
 pub(crate) const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
@@ -107,10 +104,14 @@ enum Drag {
         index: usize,
         grab: f32,
     },
+    /// The notes it resizes are [`View::resizing`].
     Resize {
         index: usize,
-        /// Where the press that began the resize landed: a release near it changes nothing.
+        /// Where the press that began the resize landed: a release on the grid line it snaps to
+        /// changes nothing.
         press_origin: Pos2,
+        /// The channel and pattern it began in.
+        within: (usize, usize),
     },
     /// Rubber-band selection from this corner.
     Select {
@@ -143,6 +144,8 @@ pub(crate) struct View {
     /// Length given to new notes: the last length drawn or resized to.
     pub note_len: u32,
     drag: Option<Drag>,
+    /// The notes a resize took hold of, by index, as they were when it began.
+    resizing: Vec<(usize, Note)>,
     /// The note sounding while the pointer is held (channel, key).
     previewing: Option<(usize, u8)>,
     /// Whether the last press on the grid landed on a note.
@@ -169,6 +172,7 @@ impl Default for View {
             top_key: 84.0,
             note_len: STEP * 2,
             drag: None,
+            resizing: Vec::new(),
             previewing: None,
             on_note: false,
             selected: Vec::new(),
@@ -293,14 +297,14 @@ fn in_range(notes: &[Note], (from, to): (u32, u32)) -> Vec<usize> {
     notes.iter().enumerate().filter(|(_, n)| (from..to).contains(&n.start)).map(|(i, _)| i).collect()
 }
 
-/// The lengths a resize gives the notes `group` of `notes`, by index, when it makes note `index`
-/// end at the tick `end`: the others change by as much as it does, and none is shorter than
-/// `shortest` (a grid cell) or longer than [`MAX_TICK`].
-fn resized(notes: &[Note], group: &[usize], index: usize, end: u32, shortest: u32) -> Vec<(usize, u32)> {
-    let Some(grabbed) = notes.get(index) else { return Vec::new() };
+/// How much longer a resize makes the notes `held` (by index) when it makes note `index` end at
+/// the tick `end`, and the length each gets: they all change by as much as it does, and none is
+/// shorter than `shortest` (a grid cell) or longer than [`MAX_TICK`], as `note.edit` has it.
+fn resized(held: &[(usize, Note)], index: usize, end: u32, shortest: u32) -> (i64, Vec<(usize, u32)>) {
+    let Some((_, grabbed)) = held.iter().find(|(j, _)| *j == index) else { return (0, Vec::new()) };
     let fit = |len: i64| len.clamp(i64::from(shortest.max(1)), i64::from(MAX_TICK)) as u32;
     let delta = i64::from(fit(i64::from(end) - i64::from(grabbed.start))) - i64::from(grabbed.len);
-    group.iter().filter_map(|&j| notes.get(j).map(|n| (j, fit(i64::from(n.len) + delta)))).collect()
+    (delta, held.iter().map(|(j, n)| (*j, fit(i64::from(n.len) + delta))).collect())
 }
 
 /// A note that is not there yet (a stamp under the pointer, a resize being dragged): see-through.
@@ -836,7 +840,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // Notes under a resize drag are only outlined where they are: their preview at the length
     // being dragged to is drawn over them below. They keep their automation ids all the while.
     let resize_group: Vec<usize> = match app.piano.drag {
-        Some(Drag::Resize { index, .. }) => app.piano.group(index),
+        Some(Drag::Resize { .. }) => app.piano.resizing.iter().map(|(j, _)| *j).collect(),
         _ => Vec::new(),
     };
     for (i, n) in notes.iter().enumerate().filter(|(_, n)| in_sight(n)) {
@@ -1034,7 +1038,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 }
                 if resp.drag_started() {
                     app.piano.drag = Some(if on_end(origin, n) {
-                        Drag::Resize { index: i, press_origin: origin }
+                        app.piano.resizing = app.piano.group(i).into_iter().filter_map(|j| Some((j, notes.get(j)?.clone()))).collect();
+                        Drag::Resize { index: i, press_origin: origin, within: (channel, pattern) }
                     } else {
                         Drag::Move { index: i, grab: tick_of(origin.x) - n.start as f32 }
                     });
@@ -1145,29 +1150,39 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         };
     }
     // A resize only previews while it is held: the note grabbed, and every other selected note,
-    // drawn see-through at the length the grid line under the pointer gives it. Letting go
-    // commits those lengths, unless the pointer came back to where the drag began.
-    if let Some(Drag::Resize { index, press_origin }) = app.piano.drag
-        && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos()))
-    {
-        let lengths = resized(notes, &app.piano.group(index), index, nearest(pos.x), snap_to);
-        for &(j, len) in &lengths {
-            let Some(n) = notes.get(j) else { continue };
-            preview(&g, note_rect(&Note { len, ..n.clone() }), color);
-            if j == index {
-                let (x, top) = (x_of(n.start.saturating_add(len) as f32), y_of(f32::from(n.key)));
-                g.line_segment([pos2(x, top), pos2(x, top + key_h)], Stroke::new(2.0, color));
-            }
-        }
-        if resp.drag_stopped() && (pos.x - press_origin.x).abs() > RESIZE_SLOP {
-            // One `note.set` per note, not one `note.edit` with a `dlen`: each note stops at a
-            // grid cell on its own, which one delta cannot say. The drag key makes them one undo step.
-            for (j, len) in lengths {
-                if j == index {
-                    app.piano.note_len = len;
+    // drawn see-through at the length the grid line under the pointer gives it. Letting go of the
+    // button commits those lengths, unless that is the grid line the press was on. It works on
+    // the notes it took hold of: should they change under it (a key deleted them, the roll
+    // switched channel or pattern) or the window lose the keyboard, it lets go with no change,
+    // as it does on Escape.
+    if let Some(Drag::Resize { index, press_origin, within }) = app.piano.drag {
+        let intact = within == (channel, pattern) && app.piano.resizing.iter().all(|(j, n)| notes.get(*j) == Some(n));
+        let at = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos()));
+        match at.filter(|_| intact && ui.input(|i| i.focused)) {
+            None => app.piano.drag = None,
+            Some(pos) => {
+                let moved = nearest(pos.x) != nearest(press_origin.x);
+                let (dlen, lengths) = if moved {
+                    resized(&app.piano.resizing, index, nearest(pos.x), snap_to)
+                } else {
+                    (0, app.piano.resizing.iter().map(|(j, n)| (*j, n.len)).collect())
+                };
+                for ((j, n), (_, len)) in app.piano.resizing.iter().zip(&lengths) {
+                    preview(&g, note_rect(&Note { len: *len, ..n.clone() }), color);
+                    if *j == index {
+                        let (x, top) = (x_of(n.start.saturating_add(*len) as f32), y_of(f32::from(n.key)));
+                        g.line_segment([pos2(x, top), pos2(x, top + key_h)], Stroke::new(2.0, color));
+                    }
                 }
-                if notes.get(j).is_some_and(|n| n.len != len) {
-                    app.exec("note.set", json!({"channel": channel, "index": j, "len": len, "drag": key}));
+                if moved && resp.drag_stopped_by(PointerButton::Primary) {
+                    // One command for the whole selection: `shortest` stops each note at a grid cell.
+                    if let Some((_, len)) = lengths.iter().find(|(j, _)| *j == index) {
+                        app.piano.note_len = *len;
+                    }
+                    if app.piano.resizing.iter().zip(&lengths).any(|((_, n), (_, len))| n.len != *len) {
+                        let indexes: Vec<usize> = app.piano.resizing.iter().map(|(j, _)| *j).collect();
+                        app.exec("note.edit", json!({"channel": channel, "indexes": indexes, "dlen": dlen, "shortest": snap_to}));
+                    }
                 }
             }
         }
@@ -1176,6 +1191,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // (the window lost the pointer): none is left half done.
     if resp.drag_stopped() || !resp.dragged() {
         app.piano.drag = None;
+    }
+    if !matches!(app.piano.drag, Some(Drag::Resize { .. })) {
+        app.piano.resizing.clear();
     }
     let on_note = resp.interact_pointer_pos().filter(|_| resp.secondary_clicked()).and_then(note_at).map(|(i, _)| i);
     if let Some(i) = on_note {
@@ -1547,13 +1565,89 @@ mod tests {
     #[test]
     fn resized_lengths_keep_between_a_grid_cell_and_the_longest_there_is() {
         let note = |start, len| Note { start, len, ..Note::default() };
-        let notes = [note(0, 96), note(96, 48), note(10, 200)];
-        // The grabbed note ends at 48: it and the other selected note both lose 48, the other down to a cell.
-        assert_eq!(resized(&notes, &[0, 1], 0, 48, 24), [(0, 48), (1, 24)]);
-        // An end past the note's start is a cell long, never nothing.
-        assert_eq!(resized(&notes, &[0], 0, 0, 24), [(0, 24)]);
+        let held = [(0, note(0, 96)), (1, note(96, 48)), (2, note(10, 200))];
+        // The grabbed note ends at 48: it and the other held note both lose 48, the other down to a cell.
+        assert_eq!(resized(&held[..2], 0, 48, 24), (-48, vec![(0, 48), (1, 24)]));
+        // An end before the note's start is a cell long, never nothing.
+        assert_eq!(resized(&held[..1], 0, 0, 24).1, [(0, 24)]);
         // Growing stops at the longest note there is.
-        assert_eq!(resized(&notes, &[0, 2], 0, u32::MAX, 24), [(0, MAX_TICK), (2, MAX_TICK)]);
-        assert!(resized(&notes, &[7], 7, 96, 24).is_empty(), "a note that is not there has no length");
+        assert_eq!(resized(&[held[0].clone(), held[2].clone()], 0, u32::MAX, 24).1, [(0, MAX_TICK), (2, MAX_TICK)]);
+        assert!(resized(&held, 7, 96, 24).1.is_empty(), "a note that is not held has no length");
+    }
+
+    /// Two notes a bar apart, both selected (and the notes `also` after them, not), and the pointer
+    /// held on the first one's right edge and dragged out by half a bar: the resize is under way.
+    fn resizing_two(h: &mut Harness<'_, LoopcraftApp>, also: &[Value]) {
+        h.state_mut().exec("note.add", json!({"start": 0, "key": 60, "len": 96}));
+        h.state_mut().exec("note.add", json!({"start": 192, "key": 64, "len": 96}));
+        for note in also {
+            h.state_mut().exec("note.add", note.clone());
+        }
+        h.run_steps(2);
+        h.state_mut().piano.selected = vec![0, 1];
+        h.run_steps(1);
+        let path = [cell(h, 93.0, 60), cell(h, 144.0, 60)];
+        hold_through(h, &path, Modifiers::NONE);
+        assert!(matches!(h.state().piano.drag, Some(Drag::Resize { .. })), "the resize is under way");
+    }
+
+    fn key(h: &mut Harness<'_, LoopcraftApp>, key: Key) {
+        for pressed in [true, false] {
+            h.event(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(2);
+    }
+
+    #[test]
+    fn escape_lets_go_of_a_resize_without_a_change() {
+        let mut h = harness();
+        resizing_two(&mut h, &[]);
+        key(&mut h, Key::Escape);
+        let at = cell(&h, 144.0, 60);
+        release(&mut h, at, Modifiers::NONE);
+        assert_eq!(notes(&h), [(0, 96, 60), (192, 96, 64)]);
+    }
+
+    #[test]
+    fn a_resize_whose_notes_were_deleted_under_it_changes_no_other_note() {
+        let mut h = harness();
+        resizing_two(&mut h, &[json!({"start": 384, "key": 67, "len": 48})]);
+        // Delete takes the two selected notes away: the third moves down to the index the drag grabbed.
+        key(&mut h, Key::Delete);
+        assert_eq!(notes(&h), [(384, 48, 67)]);
+        let at = cell(&h, 144.0, 60);
+        release(&mut h, at, Modifiers::NONE);
+        assert_eq!(notes(&h), [(384, 48, 67)], "the note left alone keeps its length");
+    }
+
+    #[test]
+    fn a_resize_lets_go_when_the_window_loses_the_keyboard() {
+        let mut h = harness();
+        resizing_two(&mut h, &[]);
+        h.input_mut().focused = false;
+        h.run_steps(2);
+        h.input_mut().focused = true;
+        let at = cell(&h, 144.0, 60);
+        release(&mut h, at, Modifiers::NONE);
+        assert_eq!(notes(&h), [(0, 96, 60), (192, 96, 64)]);
+    }
+
+    #[test]
+    fn zoomed_out_a_resize_by_one_grid_cell_still_lands() {
+        let mut h = harness();
+        h.state_mut().exec("note.add", json!({"start": 0, "key": 60, "len": 96}));
+        h.state_mut().piano.px_per_tick = 0.05;
+        h.run_steps(2);
+        // At this zoom a grid cell (24 ticks) is 1.2 points wide: well inside any pixel threshold.
+        let at = |h: &Harness<'_, LoopcraftApp>, tick: f32| {
+            let p = cell(h, 0.0, 60);
+            pos2(p.x + tick * h.state().piano.px_per_tick, p.y)
+        };
+        // Grabbed by its right edge (the note's drawing stops a point short of its end), dragged far
+        // out and back to one cell past its end.
+        let path = [at(&h, 70.0), at(&h, 1200.0), at(&h, 120.0)];
+        drag_through(&mut h, &path, Modifiers::NONE);
+        let len = notes(&h)[0].1;
+        assert!(len > 96 && len <= 120, "one cell longer, not dropped: {len}");
     }
 }
