@@ -83,6 +83,25 @@ pub fn level(s: &Session, control: &SurfaceControl) -> f32 {
     control.target.as_ref().and_then(|target| s.project.automation_level(target)).unwrap_or(0.0)
 }
 
+/// How many steps the parameter of `control` takes from the bottom of its range to the top when
+/// it is a choice or a switch (an effect slot's on/off is one), so that a key moves it one choice;
+/// `None` for a parameter that goes smoothly, or for no parameter at all.
+pub fn steps(s: &Session, control: &SurfaceControl) -> Option<usize> {
+    let target = control.target.as_ref()?;
+    let (kind, param) = match *target {
+        Target::ChannelParam { channel, param } => (s.project.channels.iter().find(|c| c.id == channel)?.plugin.kind, param),
+        Target::EffectParam { insert, slot, param } => (s.project.mixer.get(insert)?.effects.get(slot)?.plugin.kind, param),
+        Target::EffectEnabled { .. } => return Some(1),
+        _ => return None,
+    };
+    if kind.params().get(param)?.choices.is_empty() {
+        return None;
+    }
+    // The range a curve or a control drives, which for some parameters is fewer choices than they have.
+    let scale = s.project.automation_scale(target)?;
+    Some(((scale.max - scale.min).round() as usize).max(1))
+}
+
 /// The place of the control a command names, checked against the surface.
 fn control(s: &Session, p: &Value) -> Result<usize> {
     if p.get("control").is_none_or(Value::is_null) {

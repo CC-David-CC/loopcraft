@@ -47,7 +47,9 @@ the project.
    says what it moves.
 3. Drag a knob up and down, or drag or click in a slider's slot: the parameter follows across its
    whole range. A button switches its parameter between the bottom and the top of its range, which
-   turns an effect slot on and off or a volume all the way up and down.
+   turns an effect slot on and off or a volume all the way up and down. With the keyboard on a
+   knob or slider, the arrow keys move it; on a parameter of choices (a drum's kind, a mode) each
+   press goes to the next choice.
 
 The right-click menu also **Unlink**s the control, **Rename…**s it, makes it a knob, slider or
 button, and **Remove**s it. Each of these, and each move, is an undo step (a drag is one step).

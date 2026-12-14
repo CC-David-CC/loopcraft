@@ -239,7 +239,7 @@ pub(crate) fn tweaked(s: &mut Session, id: &str, p: &Value) {
     }
     s.controllers.last_tweaked = Some(Tweak { target: target.clone(), label });
     // A Peak Controller that waits takes it, unless it is a knob of its own or nothing it can drive.
-    let own = |at: (usize, usize)| matches!(target, Target::EffectMix { insert, slot } | Target::EffectParam { insert, slot, .. } if (insert, slot) == at);
+    let own = |at: (usize, usize)| matches!(target, Target::EffectMix { insert, slot } | Target::EffectEnabled { insert, slot } | Target::EffectParam { insert, slot, .. } if (insert, slot) == at);
     if let Some((insert, slot)) = s.controllers.linking.filter(|at| !own(*at) && s.project.can_link(&target)) {
         s.controllers.linking = None;
         // Its own command: an undo step, and at the renderer. What waited may be gone by now: then nothing is linked.

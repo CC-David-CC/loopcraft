@@ -1136,10 +1136,12 @@ mod tests {
         assert_eq!(link(&s), Some(((7, 0), None)));
 
         // "Link to…": the controller waits, and the next parameter that is tweaked is its target
-        // (not a knob of its own, and not the tempo), as one undo step of its own.
+        // (not a knob or the switch of its own, and not the tempo), as one undo step of its own.
         assert_eq!(run(&mut s, "mixer.linkEffect", json!({"insert": 7, "slot": 0, "learn": true})), json!({"waiting": true}));
         assert_eq!(s.inspect()["controllers"]["linking"], json!([7, 0]));
         run(&mut s, "mixer.effect", json!({"insert": 7, "slot": 0, "param": "base", "value": 0.5}));
+        run(&mut s, "mixer.effect", json!({"insert": 7, "slot": 0, "enabled": false}));
+        run(&mut s, "mixer.effect", json!({"insert": 7, "slot": 0, "enabled": true}));
         run(&mut s, "transport.tempo", json!({"bpm": 120}));
         assert_eq!((s.controllers.linking, link(&s)), (Some((7, 0)), Some(((7, 0), None))));
         run(&mut s, "mixer.set", json!({"insert": 3, "volume": 0.9}));

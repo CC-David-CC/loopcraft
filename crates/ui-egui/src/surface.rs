@@ -6,7 +6,7 @@
 
 use egui::accesskit::Role;
 use egui::{Align2, Rect, Sense, Ui, pos2, vec2};
-use loopcraft_engine::surface::{kind_name, level, linked_name};
+use loopcraft_engine::surface::{kind_name, level, linked_name, steps};
 use loopcraft_project::{ControlKind, SurfaceControl};
 use serde_json::json;
 
@@ -93,10 +93,16 @@ fn cell_ui(app: &mut LoopcraftApp, ui: &mut Ui, n: usize, control: &SurfaceContr
             let from = ui.ctx().data(|d| d.get_temp::<(u64, f32)>(held)).filter(|(gesture, _)| dragged && *gesture == app.gesture).map_or(at, |(_, v)| v);
             let moved = widgets::knob(app, ui, &id, rect, from, at, &hint);
             let resp = ui.ctx().read_response(widget);
-            if let Some(to) = moved.filter(|_| linked.is_some()) {
-                let key = app.drag_key(&id);
-                ui.ctx().data_mut(|d| d.insert_temp(held, (app.gesture, to)));
-                app.exec("surface.move", json!({"control": n, "value": to, "drag": key}));
+            // A key goes a choice at a time on a parameter of choices.
+            let keyed = resp.as_ref().and_then(|resp| app.focus.nudge(ui, resp)).map(|nudge| nudged(nudge, at, steps(&app.session, control)));
+            if let Some(to) = keyed.or(moved).filter(|_| linked.is_some()) {
+                // A drag is one undo step; each key is a step of its own.
+                let mut params = json!({"control": n, "value": to});
+                if keyed.is_none() && resp.as_ref().is_some_and(egui::Response::dragged) {
+                    ui.ctx().data_mut(|d| d.insert_temp(held, (app.gesture, to)));
+                    params["drag"] = json!(app.drag_key(&id));
+                }
+                app.exec("surface.move", params);
             }
             resp
         }
@@ -142,7 +148,7 @@ fn slider(app: &mut LoopcraftApp, ui: &Ui, n: usize, rect: Rect, at: f32, linked
     widgets::raised(p, cap, 2.0, widgets::tint(t::FADER_CAP(), 0.3 * widgets::hover(p, &resp)), false);
     widgets::access(app, ui, resp.id, |node| focus::slider(node, at, None));
     let new = if let Some(nudge) = app.focus.nudge(ui, &resp) {
-        Some(nudge.of(at, at))
+        Some(nudged(nudge, at, app.session.project.surface.get(n).and_then(|control| steps(&app.session, control))))
     } else {
         resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()).map(|ptr| (travel.bottom() - ptr.y) / travel.height().max(1.0))
     };
@@ -155,6 +161,17 @@ fn slider(app: &mut LoopcraftApp, ui: &Ui, n: usize, rect: Rect, at: f32, linked
         app.exec("surface.move", params);
     }
     resp
+}
+
+/// Where a key (or assistive technology) puts a control that stands at `at`: on a parameter of
+/// `steps` choices an arrow goes to the next choice that way, where its small step would round back
+/// to the one it is on.
+fn nudged(nudge: focus::Nudge, at: f32, steps: Option<usize>) -> f32 {
+    let to = nudge.of(at, at);
+    match (nudge, steps) {
+        (focus::Nudge::By(_), Some(steps)) if to != at => (at + (to - at).signum() / steps as f32).clamp(0.0, 1.0),
+        _ => to,
+    }
 }
 
 /// The right-click menu of control `n`.
@@ -281,6 +298,43 @@ mod tests {
         click(&mut h, "surface.0", egui::PointerButton::Secondary);
         click(&mut h, "surface.0.menu.remove", egui::PointerButton::Primary);
         assert_eq!(h.state().session.project.surface.len(), 2);
+    }
+
+    #[test]
+    fn keys_step_a_knob_and_a_slider_through_choices_one_undo_step_a_press() {
+        let mut h = window();
+        let kind = |channel| json!({"type": "channel-param", "channel": channel, "param": drum::KIND});
+        h.state_mut().exec("surface.add", json!({"target": kind(1)}));
+        h.state_mut().exec("surface.add", json!({"kind": "slider", "target": kind(4)}));
+        h.state_mut().exec("surface.add", json!({"target": {"type": "channel-volume", "channel": 3}}));
+        h.run_steps(3);
+        let press = |h: &mut Harness<'_>, id: &str, key: egui::Key, times: usize| {
+            // The control takes the keyboard, as Tab brings it there.
+            h.ctx.memory_mut(|m| m.request_focus(egui::Id::new(id)));
+            h.run_steps(2);
+            for _ in 0..times {
+                h.key_press(key);
+                h.run_steps(2);
+            }
+        };
+        let choice = |h: &Harness<'_>, at: usize| h.state().session.project.channels[at].plugin.get(drum::KIND);
+
+        // A press is a choice: the knob goes from Kick up two, the slider from Snare (the fourth row) down one.
+        let snare = choice(&h, 3);
+        press(&mut h, "surface.0", egui::Key::ArrowUp, 2);
+        assert_eq!(choice(&h, 0), 2.0);
+        press(&mut h, "surface.1", egui::Key::ArrowDown, 1);
+        assert_eq!(choice(&h, 3), snare - 1.0);
+
+        // On a parameter that goes smoothly, each press is an undo step of its own.
+        let volume = |h: &Harness<'_>| h.state().session.project.channels[2].volume;
+        let was = volume(&h);
+        press(&mut h, "surface.2", egui::Key::ArrowUp, 1);
+        let first = volume(&h);
+        press(&mut h, "surface.2", egui::Key::ArrowUp, 1);
+        assert!(volume(&h) > first && first > was, "{was} {first} {}", volume(&h));
+        h.state_mut().exec("edit.undo", json!({}));
+        assert_eq!(volume(&h), first, "undo goes back to the first press");
     }
 
     #[test]
