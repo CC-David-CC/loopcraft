@@ -1124,6 +1124,11 @@ mod tests {
         assert!(rig.app().session.view.piano.porta && toggled(&rig, Role::Button, "Portamento") == Some(Toggled::True));
         rig.run("note.porta", json!({"indexes": [0]}));
         rig.h.get_by_role_and_label(Role::ListItem, "C5, bar 1 step 5, 1 step, portamento");
+        // The keys that open a menu are no switches.
+        for menu in ["View", "Note tools"] {
+            let told: Vec<_> = rig.h.query_all_by_role_and_label(Role::Button, menu).map(|node| node.accesskit_node().toggled()).collect();
+            assert!(!told.is_empty() && told.iter().all(Option::is_none), "{menu}: {told:?}");
+        }
         rig.run("playlist.addClip", json!({"track": 1, "start": 0}));
         rig.h.state_mut().dock.top_tab = crate::Panel::Playlist;
         rig.frames(3);

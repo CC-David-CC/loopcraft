@@ -426,10 +426,16 @@ fn cycled(resp: &Response, at: usize, len: usize) -> Option<usize> {
     Some((at + step) % len.max(1))
 }
 
-/// A key of the tool strip with a caption, lit while `on`: to a screen reader, a button pressed or not.
+/// A [`caption_key`] that turns something on and off: to a screen reader, a button pressed or not.
+fn switch_key(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, id: &str, rect: Rect, caption: &str, on: bool, hint: &str) -> Response {
+    let resp = caption_key(app, ui, p, id, rect, caption, on, hint);
+    widgets::access(app, ui, resp.id, |node| node.set_toggled(on.into()));
+    resp
+}
+
+/// A key of the tool strip with a caption, lit while `on`.
 fn caption_key(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, id: &str, rect: Rect, caption: &str, on: bool, hint: &str) -> Response {
     let resp = widgets::strip_button(app, ui, p, id, rect, None, on, hint);
-    widgets::access(app, ui, resp.id, |node| node.set_toggled(on.into()));
     p.text(rect.center(), Align2::CENTER_CENTER, caption, font(11.0), if on { t::TEXT_DARK() } else { t::TEXT() });
     resp
 }
@@ -684,12 +690,12 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     }
     // The kind of note drawn: one of the two, or plain notes with both off.
     let hint = "Slide: the notes drawn and painted glide the notes sounding under them to their pitch, and start no sound";
-    if caption_key(app, ui, &p, "piano.slide", cell(36.0), "Slide", set.slide, hint).clicked() {
+    if switch_key(app, ui, &p, "piano.slide", cell(36.0), "Slide", set.slide, hint).clicked() {
         let piano = &mut app.session.view.piano;
         (piano.slide, piano.porta) = (!set.slide, false);
     }
     let hint = "Portamento: the notes drawn and painted glide in from the note played before them, over the channel's Porta time";
-    if caption_key(app, ui, &p, "piano.porta", cell(36.0), "Porta", set.porta, hint).clicked() {
+    if switch_key(app, ui, &p, "piano.porta", cell(36.0), "Porta", set.porta, hint).clicked() {
         let piano = &mut app.session.view.piano;
         (piano.porta, piano.slide) = (!set.porta, false);
     }

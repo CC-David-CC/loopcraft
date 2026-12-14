@@ -565,6 +565,9 @@ pub(crate) struct Voice {
     pub onset: bool,
     /// A portamento note's glide in: the frames it takes ([`loopcraft_project::Note::porta`]).
     pub porta_in: Option<f64>,
+    /// Started at a frame of the block that has been played already (a legato note whose voice
+    /// ended before it): the renderer plays it from its own frame all the same.
+    pub late: bool,
     /// Frames until another note cuts it off (mono, a cut group, the polyphony limit).
     choke: f64,
     env: Option<Env>,
@@ -817,6 +820,7 @@ impl Voice {
             cue: 0,
             onset: false,
             porta_in: None,
+            late: false,
             choke: f64::INFINITY,
             env,
             fade: None,

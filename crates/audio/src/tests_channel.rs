@@ -424,24 +424,31 @@ fn the_polyphony_limit_holds_for_portamento_notes_in_any_size_of_block() {
 
 #[test]
 fn what_a_channel_played_last_is_remembered_by_channel_and_by_chord() {
+    // Voices that have ended: what was kept in mind of them stands.
+    let gone = |_: u64| None;
     let mut struck = Vec::with_capacity(2);
-    assert!(glided_from(&struck, 7, 0).is_nan(), "nothing before the first note");
-    remember(&mut struck, 7, 0, 57.0);
-    assert!(glided_from(&struck, 7, 0).is_nan(), "nor for a note of its chord");
-    remember(&mut struck, 7, 100, 60.0);
-    remember(&mut struck, 7, 100, 64.0);
-    assert_eq!(glided_from(&struck, 7, 100), 57.0, "a tone of a chord glides from the note before the chord");
-    assert_eq!(glided_from(&struck, 7, 200), 64.0, "the next from its last tone");
+    assert!(glided_from(&struck, 7, 0, gone).is_nan(), "nothing before the first note");
+    remember(&mut struck, 7, 0, (1, 57.0), gone);
+    assert!(glided_from(&struck, 7, 0, gone).is_nan(), "nor for a note of its chord");
+    remember(&mut struck, 7, 100, (2, 60.0), gone);
+    remember(&mut struck, 7, 100, (3, 64.0), gone);
+    assert_eq!(glided_from(&struck, 7, 100, gone), 57.0, "a tone of a chord glides from the note before the chord");
+    assert_eq!(glided_from(&struck, 7, 200, gone), 64.0, "the next from its last tone");
+    // While its voice sounds, the pitch it is at now; and the pitch it was at when the next came.
+    let at_62 = |id: u64| (id == 3).then_some(62.0);
+    assert_eq!(glided_from(&struck, 7, 200, at_62), 62.0);
     // A note that started before the last one kept in mind changes nothing.
-    remember(&mut struck, 7, 50, 40.0);
-    assert_eq!(glided_from(&struck, 7, 200), 64.0);
-    assert!(glided_from(&struck, 8, 200).is_nan(), "each channel its own");
-    remember(&mut struck, 8, 300, 40.0);
+    remember(&mut struck, 7, 50, (4, 40.0), gone);
+    assert_eq!(glided_from(&struck, 7, 200, gone), 64.0);
+    remember(&mut struck, 7, 300, (5, 48.0), at_62);
+    assert_eq!(glided_from(&struck, 7, 300, gone), 62.0);
+    assert!(glided_from(&struck, 8, 200, gone).is_nan(), "each channel its own");
+    remember(&mut struck, 8, 300, (6, 40.0), gone);
     // Past the room made, the channel that played longest ago makes way, and nothing grows.
-    remember(&mut struck, 9, 400, 50.0);
+    remember(&mut struck, 9, 400, (7, 50.0), gone);
     assert_eq!((struck.len(), struck.capacity()), (2, 2));
-    assert!(glided_from(&struck, 7, 500).is_nan());
-    assert_eq!((glided_from(&struck, 8, 500), glided_from(&struck, 9, 500)), (40.0, 50.0));
+    assert!(glided_from(&struck, 7, 500, gone).is_nan());
+    assert_eq!((glided_from(&struck, 8, 500, gone), glided_from(&struck, 9, 500, gone)), (40.0, 50.0));
 }
 
 #[test]
@@ -573,28 +580,51 @@ fn a_block_crowded_with_onsets_and_slides_sounds_as_small_blocks_of_it_do() {
 }
 
 #[test]
-fn a_legato_note_its_voice_never_reaches_is_never_glided_from() {
-    // A sample played as it was recorded, its note held a step and a half: the voice has ended
-    // when C6 takes it over at 0.25 s, so C5 is the last the channel played. A tenth of a second
-    // of it ends before, in the same block; a quarter of a second ends right there, the last
-    // frame of the sample the one before C6's, in one block or between two.
-    for (len, frames) in [(SR / 10, 12000), (SR / 4, 12000), (SR / 4, 1000)] {
+fn a_legato_note_whose_voice_has_run_out_starts_its_own_and_glides_in_from_the_last_heard() {
+    // A sample played as it was recorded, its note held a step and a half; C6 (flagged) comes
+    // at 0.25 s, legato, but the voice has ended by then: C6 starts a voice of its own and glides
+    // in from C5. A tenth of a second of sample ends before C6, a quarter of a second right
+    // there (its last frame the one before C6's); in one block, or in blocks of 1000.
+    let heard = [(SR / 10, 12000), (SR / 10, 1000), (SR / 4, 12000), (SR / 4, 1000)].map(|(len, frames)| {
         let mut bank = SampleBank::new();
         bank.insert("short".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![(0..len).map(|i| (i as f32 * 0.1).sin() * 0.5).collect()] }));
         let mut sampler = Plugin::new(PluginKind::Sampler);
         sampler.sample = "short".into();
         let channel = Channel { plugin: sampler, volume: 1.0, ..channel(&[("mono", 1.0), ("porta", 250.0)]) };
-        let p = project(vec![(channel, vec![at(0, 3, 60), at(2, 2, 72)])]);
-        let id = p.channels[0].id;
+        let p = project(vec![(channel, vec![at(0, 3, 60), Note { porta: true, ..at(2, 2, 72) }])]);
         let mut r = Renderer::new(Arc::new(p), Arc::new(bank), SR as f32);
         r.play();
         let heard = live(&mut r, frames, 0.5);
+        let x = &heard.channels[0];
         if len == SR / 4 {
-            let (last, after) = (heard.channels[0][len as usize - 1], &heard.channels[0][len as usize..]);
-            assert!(last != 0.0 && after.iter().all(|s| *s == 0.0), "the sample's last frame is heard, nothing after it");
+            assert!(x[len as usize - 1] != 0.0, "the sample's last frame is heard");
         }
-        assert_eq!(glided_from(&r.struck, id, u64::MAX), 60.0, "{len} frames of sample in blocks of {frames}");
+        let c5 = hz(&heard, 0.01, 0.09);
+        let rising = [hz(&heard, 0.252, 0.28), hz(&heard, 0.30, 0.33)];
+        assert!(x[SR as usize / 4] == 0.0 && x[SR as usize / 4 + 1] != 0.0, "C6 starts at its own frame");
+        assert!(
+            c5 * 0.99 < rising[0] && rising[0] < c5 * 1.1 && rising[0] < rising[1],
+            "{len} frames of sample in blocks of {frames}: from {c5} Hz, {rising:?}"
+        );
+        rising
+    });
+    for [a, b] in &heard {
+        assert!((a / heard[0][0] - 1.0).abs() < 0.01 && (b / heard[0][1] - 1.0).abs() < 0.01, "{heard:?}");
     }
+}
+
+#[test]
+fn a_portamento_note_glides_in_from_where_the_note_before_it_got_to() {
+    // A3, then A4 at 0.25 s gliding in from it over 400 ms, but cut off on the way by A2 at 0.5 s:
+    // A4 got about five eighths of the way up, and A2 glides down from there, not from A4.
+    let p = project(vec![(
+        tone(&[("mono", 1.0), ("porta", 400.0)]),
+        vec![at(0, 1, 57), Note { porta: true, ..at(2, 1, 69) }, Note { porta: true, ..at(4, 4, 45) }],
+    )]);
+    let out = render(&p);
+    let start = hz(&out, 0.502, 0.53);
+    let (low, high) = (loopcraft_dsp::note_hz(62.0), loopcraft_dsp::note_hz(66.0));
+    assert!(f64::from(low) < start && start < f64::from(high), "from where A4 was: {start} Hz");
 }
 
 #[test]
@@ -607,7 +637,7 @@ fn a_legato_note_further_than_a_glide_goes_is_glided_from_where_its_glide_arrive
     r.play();
     let heard = live(&mut r, 1000, 0.7);
     assert!(near(hz(&heard, 0.3, 0.45), 73), "{}", hz(&heard, 0.3, 0.45));
-    assert_eq!(glided_from(&r.struck, id, u64::MAX), 73.0);
+    assert_eq!(glided_from(&r.struck, id, u64::MAX, sounding(&r.voices)), 73.0);
 }
 
 #[test]
