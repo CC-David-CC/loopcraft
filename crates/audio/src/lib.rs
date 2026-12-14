@@ -118,9 +118,10 @@ const MAX_HANDOFFS: usize = MAX_VOICES * MAX_EVENTS;
 /// voice limit is not.
 const MAX_WAITING: usize = MAX_VOICES * MAX_EVENTS;
 
-/// What a note becomes on a mono channel with portamento (an echo, an arpeggio step, the note
+/// What a note becomes on a channel with portamento (an echo, an arpeggio step, the note
 /// itself), waiting for its frame rather than started as the note starts: which held note it
-/// glides into, and so whose filter it takes over, is settled as it sounds, in the order of the
+/// glides into, and so whose filter it takes over, which note a portamento note glides in from,
+/// and which notes the polyphony limit ends, is settled as it sounds, in the order of the
 /// frames of all that waits and all that starts, whatever the size of the blocks. Its frame and
 /// what it plays are fixed as its note starts; its channel goes by its id, so a rack edit in
 /// between moves it along, and a removed channel's are let go.
@@ -167,11 +168,11 @@ impl Ord for Waiting {
     }
 }
 
-/// Whether what `ch` plays of a note waits for its frame ([`Waiting`]): a mono channel with
-/// portamento, where a note can glide into the one before it.
+/// Whether what `ch` plays of a note waits for its frame ([`Waiting`]): a channel with
+/// portamento, where a note can glide into the one before it (mono) or in from it (a
+/// portamento note, [`loopcraft_project::Note::porta`]).
 fn waits(ch: &Channel) -> bool {
-    let s = &ch.settings;
-    ch.plugin.kind != PluginKind::HostedInstrument && s.mono() && s.porta() > 0.0
+    ch.plugin.kind != PluginKind::HostedInstrument && ch.settings.porta() > 0.0
 }
 
 /// Fills `out` with, for each channel of `channels`, how many layers down the nearest channel
@@ -216,8 +217,7 @@ const NEVER: u8 = u8::MAX;
 /// voice limit is not.
 const MAX_LATER: usize = MAX_WAITING;
 
-/// A note of a stretch on a channel whose notes may wait ([`deferring`]), or a portamento note,
-/// put off to be played in the order of the
+/// A note of a stretch on a channel whose notes may wait ([`deferring`]), put off to be played in the order of the
 /// stretch: its block frame, the order it was found in, and where it is written.
 #[derive(Clone, Copy)]
 struct Later {
@@ -296,86 +296,52 @@ struct Handoff {
     at: u64,
     shift: (f32, f32),
 }
-/// The most notes of one channel [`Struck`] keeps in mind: the last one that has started, and
-/// those still to start (an echo, an arpeggio's steps, scheduled with the note they come from).
-const STRUCK_NOTES: usize = 16;
-
-/// What a channel has played, for a portamento note ([`loopcraft_project::Note::porta`]) to glide
-/// in from: the channel's [`Channel::id`] and its notes as (frame of the renderer's clock, pitch
-/// in semitones), earliest first, `len` of them. Notes are scheduled out of the order they
-/// sound in (echoes ahead of the notes after them, playlist clips one after another), so a
-/// portamento note glides in from the last note that starts before it, whichever was scheduled
-/// first; the notes of a chord all glide in from the note before the chord.
+/// What a channel last played, for a portamento note ([`loopcraft_project::Note::porta`]) to glide
+/// in from: the channel's [`Channel::id`], the frame of the renderer's clock its last notes
+/// started at, the pitch of the last of them and that of the last note before that frame (NaN
+/// for none). On a channel with portamento every note starts in the order of its frame
+/// ([`waits`]), so the note before is the one that sounded before; the notes of a chord all
+/// glide in from the note before the chord.
 #[derive(Clone, Copy)]
 struct Struck {
     channel: u32,
-    notes: [(u64, f32); STRUCK_NOTES],
-    len: usize,
-}
-
-impl Struck {
-    fn notes(&self) -> &[(u64, f32)] {
-        self.notes.get(..self.len).unwrap_or(&[])
-    }
-
-    /// The frame of the last note it has in mind.
-    fn last(&self) -> u64 {
-        self.notes().last().map_or(0, |n| n.0)
-    }
-
-    /// The pitch of the last note that starts before `frame` (NaN for none).
-    fn before(&self, frame: u64) -> f32 {
-        self.notes().iter().rev().find(|n| n.0 < frame).map_or(f32::NAN, |n| n.1)
-    }
-
-    /// Keeps `pitch` in mind from `frame`, `now` being the start of the block played: of what
-    /// started before it, only the last is needed. Past [`STRUCK_NOTES`] the furthest ahead is forgotten.
-    fn note(&mut self, frame: u64, pitch: f32, now: u64) {
-        let past = self.notes().iter().take_while(|n| n.0 < now).count();
-        if past > 1 {
-            self.notes.copy_within(past - 1..self.len, 0);
-            self.len -= past - 1;
-        }
-        // After the notes of its own frame: the last of a chord is the one the next note glides from.
-        let at = self.notes().partition_point(|n| n.0 <= frame);
-        if self.len >= STRUCK_NOTES {
-            if at >= STRUCK_NOTES {
-                return;
-            }
-            self.len = STRUCK_NOTES - 1;
-        }
-        self.notes.copy_within(at..self.len, at + 1);
-        if let Some(n) = self.notes.get_mut(at) {
-            *n = (frame, pitch);
-        }
-        self.len += 1;
-    }
+    frame: u64,
+    pitch: f32,
+    before: f32,
 }
 
 /// Keeps in mind in `struck` that channel `channel` plays `pitch` (semitones, MIDI key and fine)
-/// from frame `frame` of the renderer's clock, in a block starting at `now`, and answers the pitch
-/// a portamento note there glides in from (NaN for none). There is room for every channel of the
-/// rack, made when a project is staged; past that the channel that played longest ago makes way.
-/// Nothing is allocated.
-fn strike(struck: &mut Vec<Struck>, channel: u32, frame: u64, pitch: f32, now: u64) -> f32 {
+/// from frame `frame` of the renderer's clock, and answers the pitch a portamento note there
+/// glides in from (NaN for none). A note that starts before the last one kept in mind (on a
+/// channel without portamento, whose notes start as they are scheduled) is not kept. There is
+/// room for every channel of the rack, made when a project is staged; past that the channel that
+/// played longest ago makes way. Nothing is allocated.
+fn strike(struck: &mut Vec<Struck>, channel: u32, frame: u64, pitch: f32) -> f32 {
+    let fresh = Struck { channel, frame, pitch, before: f32::NAN };
     let at = match struck.iter().position(|s| s.channel == channel) {
         Some(at) => at,
         None if struck.len() < struck.capacity() => {
-            struck.push(Struck { channel, notes: [(0, 0.0); STRUCK_NOTES], len: 0 });
-            struck.len() - 1
+            struck.push(fresh);
+            return f32::NAN;
         }
-        None => match struck.iter().enumerate().min_by_key(|(_, s)| s.last()) {
+        None => match struck.iter().enumerate().min_by_key(|(_, s)| s.frame) {
             Some((at, _)) => at,
             None => return f32::NAN,
         },
     };
     let Some(s) = struck.get_mut(at) else { return f32::NAN };
     if s.channel != channel {
-        *s = Struck { channel, notes: [(0, 0.0); STRUCK_NOTES], len: 0 };
+        *s = fresh;
+        return f32::NAN;
     }
-    let before = s.before(frame);
-    s.note(frame, pitch, now);
-    before
+    if frame > s.frame {
+        (s.frame, s.before) = (frame, s.pitch);
+    }
+    if frame >= s.frame {
+        s.pitch = pitch;
+        return s.before;
+    }
+    f32::NAN
 }
 
 /// The most metronome clicks room is kept for: more than sound together at any tempo and block.
@@ -1257,8 +1223,6 @@ impl Renderer {
     /// oldest held note of a channel at its polyphony limit. A portamento note (`e.porta`) that
     /// starts a voice of its own starts at the pitch its channel played before it ([`Struck`])
     /// and glides to its own over the channel's porta time.
-    /// shortcut: a voice holds one glide, so of several legato notes scheduled at once (echoes
-    /// longer than their spacing) only the last one's is heard.
     /// Keeps `new` for the Envelope Controllers, as many of a kind (built-in instruments' notes,
     /// hosted ones') as there is room for voices or queued notes of that kind, and the notes of one
     /// kind never push out the other's. Hosted notes are kept as their queue keeps them: when it
@@ -1330,7 +1294,7 @@ impl Renderer {
         let s = &ch.settings;
         let frames = f64::from(s.porta()) / 1000.0 * f64::from(self.sample_rate);
         // A portamento note starts where the channel's note before it was, and glides to its own pitch.
-        let before = strike(&mut self.struck, ch.id, self.elapsed + at as u64, f32::from(e.key) + e.fine, self.elapsed);
+        let before = strike(&mut self.struck, ch.id, self.elapsed + at as u64, f32::from(e.key) + e.fine);
         let glide_in = Some(before).filter(|from| e.porta && from.is_finite() && s.porta() > 0.0);
         let held = |v: &&mut Voice| v.channel == e.channel && v.held_at(at);
         if s.mono()
@@ -1537,10 +1501,7 @@ impl Renderer {
                         slides.push((ch, at, f32::from(n.key) + fine, len / tps));
                         continue;
                     }
-                    // A portamento note too, after the notes the stretch's other clips start before it,
-                    // which it may glide in from. It takes no more than half the room, the rest is the
-                    // waiting channels'; past that it plays at once.
-                    if later || (n.porta && self.later.len() < MAX_LATER / 2) {
+                    if later {
                         let (order, pattern, index, channel) = (found, pattern as u32, index as u32, ch as u32);
                         found = found.wrapping_add(1);
                         put_off(&mut self.later, MAX_LATER, Later { at, order, pattern, id, index, channel, lane });
@@ -1569,7 +1530,7 @@ impl Renderer {
         // Once every note of this stretch has its voice, so a slide also bends the ones it starts with.
         for &(ch, at, key, frames) in &slides {
             for v in self.voices.iter_mut().filter(|v| v.channel == ch && v.held_at(at)) {
-                v.slide(at, key - f32::from(v.key), frames);
+                v.glide(at, key - f32::from(v.key), frames);
             }
         }
         (self.mix.spans, self.mix.slides) = (spans, slides);

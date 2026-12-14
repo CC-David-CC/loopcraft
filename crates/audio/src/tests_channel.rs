@@ -365,45 +365,78 @@ fn starting_again_a_portamento_note_has_nothing_to_glide_from() {
 }
 
 #[test]
-fn a_slide_takes_over_a_portamento_glide_where_it_has_got_to_in_any_size_of_block() {
-    // A4 glides in from A3 from 0.5 s to 0.75 s; a slide to C5 starts halfway, at 0.625 s.
-    let p = project(vec![(tone(&[("porta", 250.0)]), vec![at(0, 2, 57), Note { porta: true, ..at(4, 8, 69) }, Note { slide: true, ..at(5, 2, 72) }])]);
-    // In blocks of 1000 frames the two start in blocks of their own; in blocks of 6000, in one.
-    let heard = [1000, 6000].map(|frames| {
-        let mut r = Renderer::new(Arc::new(p.clone()), bank(), SR as f32);
-        r.play();
-        live(&mut r, frames, 1.5)
-    });
-    for out in &heard {
-        let before = hz(out, 0.55, 0.62);
-        assert!(240.0 < before && before < 435.0, "gliding before the slide starts: {before}");
-        assert!(near(hz(out, 0.95, 1.2), 72), "and slid to C5: {}", hz(out, 0.95, 1.2));
-    }
-    let [small, large] = [&heard[0], &heard[1]].map(|out| hz(out, 0.55, 0.62));
-    assert!((small / large - 1.0).abs() < 0.01, "{small} {large}");
+fn a_portamento_glide_slides_and_legato_notes_each_take_over_at_their_frame_in_any_size_of_block() {
+    // In blocks of 1000 frames each starts in a block of its own; in blocks of 12000, all in one.
+    let heard = |p: &Project| {
+        [1000, 12000].map(|frames| {
+            let mut r = Renderer::new(Arc::new(p.clone()), bank(), SR as f32);
+            r.play();
+            live(&mut r, frames, 1.5)
+        })
+    };
+    let alike = |heard: &[AudioBuffer; 2], from: f64, to: f64| {
+        let [small, large] = [&heard[0], &heard[1]].map(|out| hz(out, from, to));
+        assert!((small / large - 1.0).abs() < 0.01, "{from}–{to} s: {small} {large}");
+        small
+    };
+    // A4 glides in from A3 from 0.5 s to 0.75 s; a slide to C5 starts halfway, at 0.625 s, and
+    // one to D5 after it has arrived, at 0.875 s: all in one block of 12000 frames.
+    let slides = heard(&project(vec![(
+        tone(&[("porta", 250.0)]),
+        vec![at(0, 2, 57), Note { porta: true, ..at(4, 8, 69) }, Note { slide: true, ..at(5, 1, 72) }, Note { slide: true, ..at(7, 1, 74) }],
+    )]));
+    let before = alike(&slides, 0.55, 0.62);
+    assert!(240.0 < before && before < 435.0, "gliding before the first slide starts: {before}");
+    assert!(near(alike(&slides, 0.77, 0.87), 72), "the first slide is heard: {}", hz(&slides[1], 0.77, 0.87));
+    assert!(near(alike(&slides, 1.05, 1.3), 74), "and then the second: {}", hz(&slides[1], 1.05, 1.3));
+    // On a mono channel a legato note takes over the glide in, at its frame.
+    let legato = heard(&project(vec![(tone(&[("mono", 1.0), ("porta", 250.0)]), vec![at(0, 2, 57), Note { porta: true, ..at(4, 2, 69) }, at(5, 6, 72)])]));
+    let before = alike(&legato, 0.55, 0.62);
+    assert!(240.0 < before && before < 435.0, "gliding in before the legato note: {before}");
+    assert!(near(alike(&legato, 1.0, 1.3), 72), "{}", hz(&legato[1], 1.0, 1.3));
 }
 
 #[test]
-fn what_a_channel_played_is_remembered_in_the_order_it_sounds_by_channel_and_by_chord() {
-    let mut struck = Vec::with_capacity(2);
-    assert!(strike(&mut struck, 7, 0, 57.0, 0).is_nan(), "nothing before the first note");
-    // An echo scheduled ahead is not what a note before it glides from.
-    assert_eq!(strike(&mut struck, 7, 1000, 81.0, 0), 57.0);
-    assert_eq!(strike(&mut struck, 7, 100, 60.0, 0), 57.0);
-    assert_eq!(strike(&mut struck, 7, 100, 64.0, 0), 57.0, "a tone of the same chord");
-    assert_eq!(strike(&mut struck, 7, 200, 69.0, 200), 64.0, "the last tone of the chord before");
-    assert_eq!(strike(&mut struck, 7, 1500, 70.0, 1200), 81.0, "the echo, once it has started");
-    assert!(strike(&mut struck, 8, 200, 40.0, 1200).is_nan(), "each channel its own");
-    // Past the room made, the channel that played longest ago makes way, and nothing grows.
-    assert!(strike(&mut struck, 9, 1300, 50.0, 1200).is_nan());
-    assert_eq!((struck.len(), struck.capacity()), (2, 2));
-    assert_eq!(strike(&mut struck, 7, 1600, 50.0, 1600), 70.0, "the one that just played is kept");
-    assert!(strike(&mut struck, 8, 1700, 50.0, 1700).is_nan());
-    // However many notes are scheduled ahead, the last one started is kept, and the room stays.
-    for n in 0..40 {
-        strike(&mut struck, 8, 5000 + n, 30.0 + n as f32, 2000);
+fn a_delayed_echo_of_a_portamento_note_glides_in_from_the_note_sounding_before_it() {
+    // E4 (flagged) at once, its echo a second later; C5 in between, at 0.5 s.
+    let set = [("porta", 250.0), ("echoes", 1.0), ("echo_time", 10.0)];
+    let out = render(&project(vec![(tone(&set), vec![Note { porta: true, ..at(0, 2, 64) }, at(4, 2, 72)])]));
+    assert!(near(hz(&out, 0.02, 0.2), 64), "nothing before the first: {}", hz(&out, 0.02, 0.2));
+    let falling = [hz(&out, 1.02, 1.1), hz(&out, 1.12, 1.2)];
+    assert!(515.0 > falling[0] && falling[0] > falling[1] && falling[1] > 335.0, "down from C5: {falling:?}");
+    assert!(near(hz(&out, 1.3, 1.45), 64), "{}", hz(&out, 1.3, 1.45));
+}
+
+#[test]
+fn the_polyphony_limit_holds_for_portamento_notes_in_any_size_of_block() {
+    // A flagged note and a plain one a step later, with room for one: the second ends the first.
+    let p = project(vec![(tone(&[("porta", 50.0), ("max_voices", 1.0)]), vec![Note { porta: true, ..at(4, 8, 57) }, at(5, 8, 69)])]);
+    let alone = render(&project(vec![(tone(&[]), vec![at(5, 8, 69)])]));
+    for frames in [1000, 12000] {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank(), SR as f32);
+        r.play();
+        let out = live(&mut r, frames, 1.5);
+        let level = energy(&out, 0.8, 1.0) / energy(&alone, 0.8, 1.0);
+        assert!((level - 1.0).abs() < 0.05, "in blocks of {frames}, one note sounds: {level}");
+        assert!(near(hz(&out, 0.8, 1.0), 69), "{}", hz(&out, 0.8, 1.0));
     }
-    assert_eq!(strike(&mut struck, 8, 1800, 0.0, 1800), 50.0);
+}
+
+#[test]
+fn what_a_channel_played_last_is_remembered_by_channel_and_by_chord() {
+    let mut struck = Vec::with_capacity(2);
+    assert!(strike(&mut struck, 7, 0, 57.0).is_nan(), "nothing before the first note");
+    assert_eq!(strike(&mut struck, 7, 100, 60.0), 57.0);
+    assert_eq!(strike(&mut struck, 7, 100, 64.0), 57.0, "a tone of the same chord");
+    assert_eq!(strike(&mut struck, 7, 200, 69.0), 64.0, "the last tone of the chord before");
+    // A note that starts before the last one kept (one scheduled ahead, on a channel without portamento) changes nothing.
+    assert!(strike(&mut struck, 7, 150, 40.0).is_nan());
+    assert_eq!(strike(&mut struck, 7, 300, 70.0), 69.0);
+    assert!(strike(&mut struck, 8, 200, 40.0).is_nan(), "each channel its own");
+    // Past the room made, the channel that played longest ago makes way, and nothing grows.
+    assert!(strike(&mut struck, 9, 400, 50.0).is_nan());
+    assert_eq!((struck.len(), struck.capacity()), (2, 2));
+    assert_eq!(strike(&mut struck, 7, 500, 50.0), 70.0, "the one that played last is kept");
 }
 
 #[test]
@@ -415,7 +448,12 @@ fn the_pitch_memory_has_room_for_the_rack_made_when_the_project_is_staged() {
     drop(r.install(r.basis().stage(Arc::new(p(300)))));
     assert_eq!((r.struck.capacity(), r.struck.len()), (512, 1), "grown, and what was remembered moved over");
     drop(r.install(r.basis().stage(Arc::new(p(2)))));
-    assert_eq!(r.struck.capacity(), 512, "never shrunk under the renderer");
+    assert_eq!((r.struck.capacity(), r.struck.len()), (512, 1), "never shrunk under the renderer");
+    // A channel taken out of the rack is forgotten with it.
+    let mut fewer = p(3);
+    fewer.channels.remove(0);
+    drop(r.install(r.basis().stage(Arc::new(fewer))));
+    assert!(r.struck.is_empty());
 }
 
 #[test]
