@@ -188,33 +188,45 @@ mod tests {
     }
 
     #[test]
-    fn a_mode_curve_saved_before_the_markers_mode_still_picks_the_mode_it_picked() {
-        use loopcraft_project::{AutoPoint, AutomationClip, Target};
+    fn curves_and_controllers_drive_the_mode_between_the_two_choices_they_always_did() {
+        use loopcraft_project::{AutoPoint, AutomationClip, Lfo, LfoShape, Target};
         let audio = AudioBuffer { sample_rate: 8000, channels: vec![vec![0.25; 16000]] };
         let mut s = session(&audio);
-        // The sample has markers: a curve that now reached the Markers mode would cut at them.
+        // The sample has markers: whatever now reached the Markers mode would cut at them.
         s.add_marked_sample("loop", audio.clone(), vec![2000, 6000]);
         let (i, id) = (s.channel, s.project.channels[s.channel].id);
         let target = Target::ChannelParam { channel: id, param: slicer::MODE };
-        let point = |tick, value| AutoPoint { tick, value, ..AutoPoint::default() };
-        let mut old = (*s.project).clone();
-        old.version = 3;
-        old.automation.push(AutomationClip { target: target.clone(), points: vec![point(0, 0.25), point(96, 1.0)], ..AutomationClip::default() });
-        old.automation.push(AutomationClip { target: Target::ChannelVolume { channel: id }, points: vec![point(0, 0.25)], ..AutomationClip::default() });
-        let said = old.sanitise();
-        assert!(said.iter().any(|what| what.contains("Slicer's mode")), "{said:?}");
-        assert_eq!(old.automation[1].points[0].value, 0.25, "what drives anything else is left alone");
-        let cuts = |tick: f64| {
-            let mut p = old.clone();
-            p.apply_automation(&target, old.automation[0].value_at(tick, p.tempo).unwrap());
+        let (equal, transients) = (16, vec![(0, 16000)]);
+        let cuts_at = |s: &Session, level: f32| {
+            let mut p = (*s.project).clone();
+            p.apply_automation(&target, level);
             s.slice_frames(&p.channels[i].plugin)
         };
-        // A quarter of the way up was Equal parts; the top was Transients (none in this flat sample).
-        assert_eq!(cuts(0.0).len(), 16);
-        assert_eq!(cuts(96.0), [(0, 16000)]);
-        // Saved again, it is read as it is: nothing is halved twice.
-        let mut again: loopcraft_project::Project = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
-        assert!(again.sanitise().is_empty() && again.automation[0].points[1].value == 0.5);
+        // What a mixer controller hands on (its output, clamped), and every level a curve sets:
+        // under half way is Equal parts, from there to the top Transients, never Markers.
+        for level in [0.0, 0.25, 0.49] {
+            assert_eq!(cuts_at(&s, level).len(), equal, "{level}");
+        }
+        for level in [0.5, 0.75, 1.0] {
+            assert_eq!(cuts_at(&s, level), transients, "{level}");
+        }
+        // A curve at the top with a full-depth square LFO adding to it: clamped at its peak, as before.
+        let point = |tick, value| AutoPoint { tick, value, ..AutoPoint::default() };
+        let lfo = Lfo { on: true, shape: LfoShape::Square, depth: 1.0, ..Lfo::default() };
+        let clip = AutomationClip { target: target.clone(), points: vec![point(0, 1.0)], lfo, ..AutomationClip::default() };
+        let levels: Vec<f32> = (0..96).map(|tick| clip.value_at(f64::from(tick), s.project.tempo).unwrap()).collect();
+        assert!(levels.contains(&1.0) && levels.contains(&0.5), "{levels:?}");
+        assert!(levels.iter().all(|level| cuts_at(&s, *level) == transients));
+        // A MIDI controller linked to the mode, at a quarter and at the top.
+        s.execute("options.midiRemote", &json!({"on": true})).unwrap();
+        s.execute("controller.link", &json!({"target": {"type": "channel-param", "channel": id, "param": slicer::MODE}, "cc": 20})).unwrap();
+        for (value, mode) in [(0.25, 0.0), (1.0, 1.0)] {
+            assert_eq!(s.execute("controller.input", &json!({"cc": 20, "value": value})).unwrap()["linked"], true);
+            assert_eq!(s.project.channels[i].plugin.get(slicer::MODE), mode, "CC at {value}");
+        }
+        // Markers is chosen by hand.
+        s.execute("channel.param", &json!({"param": "mode", "value": 2})).unwrap();
+        assert_eq!(s.slice_frames(&s.project.channels[i].plugin).len(), 3);
     }
 
     #[test]
