@@ -10,10 +10,15 @@ const POINT: usize = 24;
 /// The most cue points read from, or written into, one file.
 pub const MAX_CUES: usize = 4096;
 
+/// The most chunks of a file looked at for its cue chunk (a WAV file has a handful), and the most
+/// entries of an RF64 or BW64 file's size table read (one for each chunk over 4 GB).
+const MAX_CHUNKS: usize = 1024;
+const MAX_TABLE: usize = 16;
+
 /// The sizes an RF64 or BW64 file (EBU Tech 3306, ITU-R BS.2088) gives in its `ds64` chunk, which
 /// comes first, for chunks too large for the 32 bits of their own size field (which then reads
-/// `0xFFFFFFFF`): the data chunk's, and those of its table, by chunk id.
-fn wide_sizes(bytes: &[u8]) -> Vec<(&[u8], u64)> {
+/// `0xFFFFFFFF`): the data chunk's, then those of its table (its first [`MAX_TABLE`]), by chunk id.
+fn wide_sizes(bytes: &[u8]) -> Vec<([u8; 4], u64)> {
     if bytes.get(12..16) != Some(b"ds64") {
         return Vec::new();
     }
@@ -22,28 +27,32 @@ fn wide_sizes(bytes: &[u8]) -> Vec<(&[u8], u64)> {
     let ds64 = ds64.get(..size.min(ds64.len())).unwrap_or_default();
     // riffSize, dataSize and sampleCount (8 bytes each), then the table: its length and entries
     // of an id and an 8-byte size.
-    let table = u32_at(ds64, 24).map_or(0, |n| n as usize);
-    let entries = ds64.get(28..).unwrap_or_default().chunks_exact(12).take(table).filter_map(|entry| Some((entry.get(..4)?, u64_at(entry, 4)?)));
-    u64_at(ds64, 8).map(|data| (&b"data"[..], data)).into_iter().chain(entries).collect()
+    let table = u32_at(ds64, 24).map_or(0, |n| n as usize).min(MAX_TABLE);
+    let entries =
+        ds64.get(28..).unwrap_or_default().chunks_exact(12).take(table).filter_map(|entry| Some((entry.get(..4)?.try_into().ok()?, u64_at(entry, 4)?)));
+    u64_at(ds64, 8).map(|data| (*b"data", data)).into_iter().chain(entries).collect()
 }
 
 /// The chunks of a RIFF/WAVE file (or of an RF64 or BW64 one) after its header, each as (id,
-/// body). A chunk cut short by the end of the file is given as far as it goes; nothing at all for
-/// what is not a WAVE file.
+/// body), the first [`MAX_CHUNKS`] of them. A chunk cut short by the end of the file is given as
+/// far as it goes; nothing at all for what is not a WAVE file.
 fn chunks(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     let head = bytes.get(..4);
     let wave = bytes.get(8..12) == Some(b"WAVE") && matches!(head, Some(b"RIFF" | b"RF64" | b"BW64"));
-    let wide = if wave && head != Some(b"RIFF") { wide_sizes(bytes) } else { Vec::new() };
+    let mut wide = if wave && head != Some(b"RIFF") { wide_sizes(bytes) } else { Vec::new() };
     let mut at = if wave { 12 } else { bytes.len() };
-    std::iter::from_fn(move || {
+    let walk = std::iter::from_fn(move || {
         if at >= bytes.len() {
             return None;
         }
         let id = bytes.get(at..at + 4)?;
         let short = u32_at(bytes, at + 4)?;
-        let size = match wide.iter().find(|(of, _)| *of == id) {
-            Some(&(_, size)) if short == u32::MAX => usize::try_from(size).unwrap_or(usize::MAX),
-            _ => usize::try_from(short).unwrap_or(usize::MAX),
+        // Only a size that does not fit its own field is looked up, and each size given is used
+        // once, in order, for chunks of the same id.
+        let long = (short == u32::MAX).then(|| wide.iter().position(|(of, _)| of[..] == *id).map(|n| wide.remove(n).1)).flatten();
+        let size = match long {
+            Some(size) => usize::try_from(size).unwrap_or(usize::MAX),
+            None => usize::try_from(short).unwrap_or(usize::MAX),
         };
         let start = at + 8;
         // The body as far as the file goes (bounded before it is added, so a declared size near
@@ -53,7 +62,8 @@ fn chunks(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
         // A chunk of an odd size is followed by a pad byte.
         at = if size < left { start + size + (size & 1) } else { bytes.len() };
         Some((id, body))
-    })
+    });
+    walk.take(MAX_CHUNKS)
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
@@ -85,18 +95,20 @@ pub fn wav_markers(bytes: &[u8]) -> Vec<usize> {
 
 /// `wav` (a RIFF/WAVE file) with a cue point at each of `frames` (the first [`MAX_CUES`] that fit
 /// a WAV file's 32 bits), in a `cue ` chunk after the others. As it was for no frames, and for
-/// what is not a RIFF/WAVE file.
-pub fn mark_wav(mut wav: Vec<u8>, frames: &[usize]) -> Vec<u8> {
+/// what is not a RIFF/WAVE file. The room the chunk takes is asked for first: a file too large to
+/// grow by it is an error, never an abort.
+pub fn mark_wav(mut wav: Vec<u8>, frames: &[usize]) -> Result<Vec<u8>, crate::Error> {
     let frames: Vec<u32> = frames.iter().filter_map(|f| u32::try_from(*f).ok()).take(MAX_CUES).collect();
     if frames.is_empty() || wav.get(..4) != Some(b"RIFF") || wav.get(8..12) != Some(b"WAVE") {
-        return wav;
+        return Ok(wav);
     }
-    if wav.len() % 2 == 1 {
+    let (pad, size) = (wav.len() % 2, 4 + POINT * frames.len());
+    wav.try_reserve_exact(pad + 8 + size).map_err(|e| crate::Error::Encode(format!("no room for the cue points: {e}")))?;
+    if pad == 1 {
         wav.push(0);
     }
-    let size = (4 + POINT * frames.len()) as u32;
     wav.extend_from_slice(b"cue ");
-    wav.extend_from_slice(&size.to_le_bytes());
+    wav.extend_from_slice(&(size as u32).to_le_bytes());
     wav.extend_from_slice(&(frames.len() as u32).to_le_bytes());
     for (id, frame) in (1u32..).zip(frames) {
         for field in [id.to_le_bytes(), frame.to_le_bytes(), *b"data", [0; 4], [0; 4], frame.to_le_bytes()] {
@@ -105,7 +117,7 @@ pub fn mark_wav(mut wav: Vec<u8>, frames: &[usize]) -> Vec<u8> {
     }
     let riff = u32::try_from(wav.len() - 8).unwrap_or(u32::MAX);
     wav[4..8].copy_from_slice(&riff.to_le_bytes());
-    wav
+    Ok(wav)
 }
 
 #[cfg(test)]
@@ -122,7 +134,7 @@ mod tests {
 
     /// The fixture: the tone with three cue points, given out of order.
     fn marked() -> Vec<u8> {
-        mark_wav(wav(), &[6000, 2000, 4000])
+        mark_wav(wav(), &[6000, 2000, 4000]).unwrap()
     }
 
     #[test]
@@ -155,7 +167,7 @@ mod tests {
         let file = authored(&[(7, 3, 6000), (2, 5000, 0), (9, 1, 2000), (4, 2, 2000)]);
         assert_eq!(decode(file.clone(), Some("wav")).unwrap().frames(), 8000, "the fixture is a WAV file");
         assert_eq!(wav_markers(&file), [0, 2000, 6000]);
-        assert_eq!(wav_markers(&mark_wav(wav(), &[100, 100, 100])), [100]);
+        assert_eq!(wav_markers(&mark_wav(wav(), &[100, 100, 100]).unwrap()), [100]);
     }
 
     /// [`authored`] as an RF64 or BW64 file: a `ds64` chunk first, holding the sizes of the file
@@ -195,6 +207,54 @@ mod tests {
     }
 
     #[test]
+    fn table_sizes_are_used_only_for_the_sentinel_and_in_order() {
+        let (le, le64) = (|n: u32| n.to_le_bytes(), |n: u64| n.to_le_bytes());
+        // A table that claims u32::MAX entries but holds two, both for `junk`: 6 bytes, then 4.
+        let ds64 = [&le64(0)[..], &le64(4), &le64(1), &le(u32::MAX), b"junk", &le64(6), b"junk", &le64(4)].concat();
+        let cue = [&le(1)[..], &le(1), &le(0), b"data", &le(0), &le(0), &le(1234)].concat();
+        let body = [
+            &b"WAVE"[..],
+            b"ds64",
+            &le(ds64.len() as u32),
+            &ds64,
+            // A junk chunk that gives its own size takes nothing from the table.
+            b"junk",
+            &le(2),
+            &[1; 2],
+            b"junk",
+            &le(u32::MAX),
+            &[1; 6],
+            b"junk",
+            &le(u32::MAX),
+            &[1; 4],
+            b"data",
+            &le(u32::MAX),
+            &[0; 4],
+            b"cue ",
+            &le(cue.len() as u32),
+            &cue,
+        ]
+        .concat();
+        let file = [&b"RF64"[..], &le(u32::MAX), &body].concat();
+        assert_eq!(wav_markers(&file), [1234]);
+    }
+
+    #[test]
+    fn only_the_first_chunks_are_looked_at() {
+        // The tone's own chunks, `filler` empty chunks, then the cue chunk.
+        let padded = |filler: usize| {
+            let mut file = wav();
+            for _ in 0..filler {
+                file.extend_from_slice(b"junk\0\0\0\0");
+            }
+            mark_wav(file, &[2000]).unwrap()
+        };
+        let room = MAX_CHUNKS - 1 - chunks(&wav()).count();
+        assert_eq!(wav_markers(&padded(room)), [2000]);
+        assert!(wav_markers(&padded(room + 1)).is_empty(), "a cue chunk past the first {MAX_CHUNKS} is not looked for");
+    }
+
+    #[test]
     fn truncated_and_malformed_cue_chunks_never_panic() {
         let file = marked();
         // Cut anywhere: inside the header, the cue chunk's header, its count, its points.
@@ -221,11 +281,11 @@ mod tests {
 
     #[test]
     fn nothing_is_written_into_what_is_not_a_wav_file_or_for_no_frames() {
-        assert_eq!(mark_wav(wav(), &[]), wav());
-        assert_eq!(mark_wav(b"not a wav".to_vec(), &[1, 2]), b"not a wav");
+        assert_eq!(mark_wav(wav(), &[]).unwrap(), wav());
+        assert_eq!(mark_wav(b"not a wav".to_vec(), &[1, 2]).unwrap(), b"not a wav");
         // (A frame past 32 bits is one only where an index is wider.)
         if let Ok(far) = usize::try_from(1u64 << 32) {
-            assert_eq!(wav_markers(&mark_wav(wav(), &[far, 5])), [5], "a frame past 32 bits is left out");
+            assert_eq!(wav_markers(&mark_wav(wav(), &[far, 5]).unwrap()), [5], "a frame past 32 bits is left out");
         }
     }
 }

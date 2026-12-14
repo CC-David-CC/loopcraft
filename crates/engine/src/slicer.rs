@@ -142,7 +142,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (marked, plain) = (dir.join("marked.wav"), dir.join("plain.wav"));
         let wav = loopcraft_audiofile::encode_wav(&audio, loopcraft_audiofile::WavFormat::Pcm16);
-        std::fs::write(&marked, loopcraft_audiofile::mark_wav(wav.clone(), &[2000, 6000, 12000])).unwrap();
+        std::fs::write(&marked, loopcraft_audiofile::mark_wav(wav.clone(), &[2000, 6000, 12000]).unwrap()).unwrap();
         std::fs::write(&plain, wav).unwrap();
 
         let mut s = session(&audio);

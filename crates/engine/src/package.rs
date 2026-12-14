@@ -350,7 +350,13 @@ fn export_zip(s: &mut Session, p: &Value) -> Result<Value> {
             (Err(_), Some(audio)) => {
                 file += ".wav";
                 let markers = s.bank.markers.get(sample.as_str()).map_or(&[][..], |at| &at[..]);
-                mark_wav(encode_wav(audio, WavFormat::Float32), markers)
+                match mark_wav(encode_wav(audio, WavFormat::Float32), markers) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        warnings.push(format!("{sample}: {e} (left out of the package)"));
+                        continue;
+                    }
+                }
             }
             (Err(e), None) => {
                 warnings.push(format!("{sample}: {e} (left out of the package)"));
@@ -568,7 +574,7 @@ mod tests {
         let dir = temp("cues");
         let file = dir.join("loop.wav");
         let audio = AudioBuffer { sample_rate: 8000, channels: vec![(0..16000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect()] };
-        std::fs::write(&file, mark_wav(encode_wav(&audio, WavFormat::Pcm16), &[2000, 6000])).unwrap();
+        std::fs::write(&file, mark_wav(encode_wav(&audio, WavFormat::Pcm16), &[2000, 6000]).unwrap()).unwrap();
         let mut s = Session::default();
         run(&mut s, "channel.add", json!({"kind": "slicer", "sample": file.to_str().unwrap()}));
         run(&mut s, "channel.param", json!({"param": "mode", "value": 2}));

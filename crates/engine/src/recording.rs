@@ -501,8 +501,9 @@ impl Session {
     /// [`Session::keep_wav`] in `format`, with a cue point at each of `markers` (frames) in the
     /// file. Audio the encoder makes nothing of is an error, and no file.
     pub(crate) fn keep_marked_wav(&self, audio: &AudioBuffer, markers: &[usize], format: WavFormat, name: impl Fn(u32) -> String) -> Result<String> {
-        let wav = try_encode_wav(audio, format).map_err(|e| Error::Io(format!("the WAV file could not be made: {e}")))?;
-        self.keep_bytes(&mark_wav(wav, markers), name)
+        let unmade = |e: loopcraft_audiofile::Error| Error::Io(format!("the WAV file could not be made: {e}"));
+        let wav = mark_wav(try_encode_wav(audio, format).map_err(unmade)?, markers).map_err(unmade)?;
+        self.keep_bytes(&wav, name)
     }
 
     /// Writes `bytes` as a new file in the recordings folder, as [`Session::keep_wav`] does.

@@ -348,7 +348,8 @@ fn a_slicer_file_too_large_to_load_again_is_foreseen_before_it_is_written() {
     for (frames, channels, cues) in [(1, 1, 1), (8000, 2, 3), (4001, 3, 67)] {
         let audio = AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; frames]; channels] };
         let cued: Vec<usize> = (1..=cues).collect();
-        let written = loopcraft_audiofile::mark_wav(loopcraft_audiofile::encode_wav(&audio, loopcraft_audiofile::WavFormat::Float32), &cued).len() as u64;
+        let written =
+            loopcraft_audiofile::mark_wav(loopcraft_audiofile::encode_wav(&audio, loopcraft_audiofile::WavFormat::Float32), &cued).unwrap().len() as u64;
         let foreseen = float_wav_bytes(frames, channels, cues);
         assert!(foreseen >= written && foreseen - written <= 1024, "{frames}×{channels}, {cues} cues: {written} written, {foreseen} foreseen");
     }
