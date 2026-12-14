@@ -1637,9 +1637,17 @@ impl Renderer {
         // Once every note of this stretch has its voice, so a slide also bends the ones it starts with.
         for &(ch, at, key, frames) in &slides {
             // Its glide waits for its frame, as a legato note's does ([`Handoff`]).
+            let glide = Some((key, frames));
+            let mut bends = false;
             for v in self.voices.iter_mut().filter(|v| v.channel == ch && v.held_at(at)) {
-                let glide = Some((key, frames));
                 let handoff = Handoff { voice: v.id, channel: v.channel_id, at: self.elapsed + at as u64, shift: None, glide, note: None };
+                queue_handoff(&mut self.handoffs, MAX_HANDOFFS, handoff);
+                bends = true;
+            }
+            // With none held now, it waits all the same: a legato note there may start a voice
+            // of its own for it to bend ([`Renderer::taken_at`]).
+            if !bends && let Some(channel) = channels.get(ch).map(|c| c.id) {
+                let handoff = Handoff { voice: u64::MAX, channel, at: self.elapsed + at as u64, shift: None, glide, note: None };
                 queue_handoff(&mut self.handoffs, MAX_HANDOFFS, handoff);
             }
         }
@@ -1948,8 +1956,20 @@ impl Renderer {
                 if self.voices.last().is_some_and(|v| v.delay <= at) {
                     self.onset(channels, last, h.at);
                 }
-                if let Some(v) = self.voices.last_mut() {
-                    v.late = true;
+                let Some(v) = self.voices.last_mut() else { continue };
+                v.late = true;
+                // The slides there that were to bend the ended voice bend this one, from its first frame.
+                let (id, frames) = (v.id, self.handoffs.partition_point(|s| s.at < h.at)..self.handoffs.partition_point(|s| s.at <= h.at));
+                let mut moved = false;
+                for s in self.handoffs.get_mut(frames).unwrap_or_default() {
+                    if s.voice == h.voice && s.note.is_none() && s.glide.is_some() {
+                        s.voice = id;
+                        moved = true;
+                    }
+                }
+                // (Those of this block are found by voice.)
+                if moved {
+                    self.index_by_voice();
                 }
             }
         }

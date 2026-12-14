@@ -763,12 +763,33 @@ fn a_legato_note_whose_voice_a_restarted_note_cut_off_starts_its_own() {
 fn a_slide_on_the_frame_of_a_legato_note_that_starts_its_own_voice_bends_it() {
     // A fifth of a second of sample under a note held half a second; at 0.25 s E5, legato,
     // after the sample has run out, starts a voice of its own, and a slide to G5 there bends
-    // it, in any size of block.
+    // it, in any size of block: also with a silent channel after it in the rack cutting the
+    // sampler's group off there, which cuts the voice that has run out, not E5's. (Its porta time
+    // has its note wait as the sampler's do, so it is played after them.)
     let slide = Note { start: 48, len: 6, slide: true, ..at(0, 1, 67) };
-    let (p, bank) = short_sample(SR / 5, 20.0, vec![at(0, 4, 60), Note { start: 48, len: 24, ..at(0, 1, 64) }, slide]);
+    let notes = vec![at(0, 4, 60), Note { start: 48, len: 24, ..at(0, 1, 64) }, slide];
+    for cut in [false, true] {
+        let (p, bank) = short_sample(SR / 5, 20.0, vec![]);
+        let mut sampled = p.channels.into_iter().next().unwrap_or_default();
+        assert!(sampled.settings.set("cut_by", 1.0));
+        let hit = (Channel { volume: 0.0, ..tone(&[("cut", 1.0), ("porta", 1.0)]) }, if cut { vec![at(2, 1, 60)] } else { vec![] });
+        let p = project(vec![(sampled, notes.clone()), hit]);
+        let heard = same_in_any_blocks(&p, &bank, 0.5);
+        let (c5, g5) = (hz_of(&heard, 0.01, 0.09), hz_of(&heard, 0.3, 0.33));
+        assert!((g5 / c5 / 2f64.powf(7.0 / 12.0) - 1.0).abs() < 0.02, "cut {cut}: {c5} Hz, then {g5} Hz");
+    }
+}
+
+#[test]
+fn a_slide_on_the_frame_a_sample_runs_out_at_bends_the_voice_its_legato_note_starts() {
+    // A quarter of a second of sample under a held C5, its last frame the one before C6's
+    // (legato) at 0.25 s, where a slide to E6 is too: C6 starts a voice of its own there, which
+    // the slide bends, in any size of block.
+    let slide = Note { start: 48, len: 6, slide: true, ..at(0, 1, 76) };
+    let (p, bank) = short_sample(SR / 4, 20.0, vec![at(0, 3, 60), at(2, 2, 72), slide]);
     let heard = same_in_any_blocks(&p, &bank, 0.5);
-    let (c5, g5) = (hz_of(&heard, 0.01, 0.09), hz_of(&heard, 0.3, 0.33));
-    assert!((g5 / c5 / 2f64.powf(7.0 / 12.0) - 1.0).abs() < 0.02, "{c5} Hz, then {g5} Hz");
+    let (c5, e6) = (hz_of(&heard, 0.01, 0.09), hz_of(&heard, 0.29, 0.32));
+    assert!((e6 / c5 / 2f64.powf(16.0 / 12.0) - 1.0).abs() < 0.02, "{c5} Hz, then {e6} Hz");
 }
 
 #[test]
