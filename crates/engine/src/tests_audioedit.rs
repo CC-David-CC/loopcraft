@@ -359,6 +359,24 @@ fn a_slicer_file_too_large_to_load_again_is_foreseen_before_it_is_written() {
 }
 
 #[test]
+fn a_slicer_file_is_refused_for_too_many_frames_or_bytes_and_never_written_empty() {
+    use crate::audioedit::{float_wav_bytes, slices_file_unfit};
+    let most = loopcraft_audiofile::MAX_FRAMES;
+    // An hour of mono resampled from 48 to 96 kHz: under the byte limit, over the decoder's frames.
+    let hour = 3600 * 96_000;
+    assert!(float_wav_bytes(hour, 1, 3) < crate::MAX_FILE_BYTES);
+    assert!(slices_file_unfit(hour, 1, 3).is_some_and(|why| why.contains("frames")));
+    assert!(slices_file_unfit(most + 1, 1, 0).is_some() && slices_file_unfit(most, 1, 67).is_none());
+    assert!(slices_file_unfit(most, 4, 3).is_some_and(|why| why.contains("MB")));
+    assert_eq!(slices_file_unfit(8000, 2, 3), None);
+    // Audio the encoder makes nothing of is an error, and no file is left behind.
+    let (s, dir, _) = session("slicer-empty");
+    let made = s.keep_marked_wav(&AudioBuffer::default(), &[1], loopcraft_audiofile::WavFormat::Float32, |n| format!("empty {n}.wav"));
+    assert!(made.is_err() && files(&dir) == 0, "{made:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn no_more_markers_go_to_a_slicer_than_it_has_keys_for() {
     let (mut s, dir, _) = session("slicer-keys");
     let keys = loopcraft_audio::SLICE_KEYS;

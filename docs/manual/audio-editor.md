@@ -32,8 +32,8 @@ on a pad in a Drum Pads window, or with **Edit sample…** in an audio clip's me
   `<name> slices <n>.wav`, with the markers in it as cue points, and the Slicer plays it in Markers
   mode. The edits stay in the editor, not yet applied. A Slicer has 68 keys (C5 up), so it takes
   67 markers inside the sample at most; with more it says so and writes nothing. The file is a
-  32-bit float WAV, so nothing over full scale is clipped; a sample whose file would be over 2 GB,
-  too large to load again, is refused the same way. **To pads** makes a Drum
+  32-bit float WAV, so nothing over full scale is clipped; a sample whose file would be too large to
+  load again (over 2 GB, or over 268,435,456 frames) is refused the same way. **To pads** makes a Drum
   Pads kit of the stretches between the markers instead.
 
 ![The audio editor showing the spectrum over time of the demo song](images/audio-editor-spectrogram.png)

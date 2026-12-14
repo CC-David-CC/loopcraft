@@ -964,6 +964,22 @@ pub(crate) fn float_wav_bytes(frames: usize, channels: usize, cues: usize) -> u6
     (frames as u64).saturating_mul(channels as u64).saturating_mul(4).saturating_add((cues as u64).saturating_mul(24)).saturating_add(1024)
 }
 
+/// Why a float WAV of `frames` frames of `channels` channels with `cues` cue points could not be
+/// loaded again, if it could not: more frames than the decoder takes, or more bytes than a sample
+/// file may have.
+pub(crate) fn slices_file_unfit(frames: usize, channels: usize, cues: usize) -> Option<String> {
+    let advice = "make the sample shorter, mono or of a lower rate first";
+    if frames > loopcraft_audiofile::MAX_FRAMES {
+        return Some(format!(
+            "the slices file would hold {frames} frames, more than the {} a sample can have to load again: {advice}",
+            loopcraft_audiofile::MAX_FRAMES
+        ));
+    }
+    let (bytes, mb) = (float_wav_bytes(frames, channels, cues), |n: u64| n.div_ceil(1 << 20));
+    (bytes > crate::MAX_FILE_BYTES)
+        .then(|| format!("the slices file would be {} MB, more than the {} MB a sample can be to load again: {advice}", mb(bytes), mb(crate::MAX_FILE_BYTES)))
+}
+
 /// A Slicer on the editor's sample, cut at its markers. The sample as it is heard in the editor
 /// (with its edits, under its gain envelope) is written as a new file with the markers in it as
 /// cue points, which other audio software reads too, so they stay with it. The edits stay in the
@@ -972,8 +988,8 @@ fn markers_to_slicer(s: &mut Session, _: &Value) -> Result<Value> {
     let editor = &s.view.audio_editor;
     let closed = || Error::BadParam("the audio editor is not open".into());
     let i = s.project.channels.iter().position(|c| Some(c.id) == editor.channel).ok_or_else(closed)?;
-    let audio = edit::envelope(&*s.editor_audio().ok_or_else(closed)?, &editor.envelope);
-    let frames = audio.frames();
+    let heard = s.editor_audio().ok_or_else(closed)?;
+    let frames = heard.frames();
     let markers: Vec<usize> = editor.markers.iter().copied().filter(|at| *at > 0 && *at < frames).collect();
     if markers.is_empty() {
         return Err(Error::BadParam("mark the sample first: a slice starts at each marker inside it".into()));
@@ -983,16 +999,11 @@ fn markers_to_slicer(s: &mut Session, _: &Value) -> Result<Value> {
         let most = loopcraft_audio::SLICE_KEYS - 1;
         return Err(Error::BadParam(format!("a Slicer plays {} slices at most: keep {most} markers inside the sample, not {}", most + 1, markers.len())));
     }
-    // A file too large to load again would leave the saved Slicer silent: nothing is written.
-    let bytes = float_wav_bytes(frames, audio.channels.len(), markers.len());
-    if bytes > crate::MAX_FILE_BYTES {
-        let mb = |n: u64| n.div_ceil(1 << 20);
-        return Err(Error::BadParam(format!(
-            "the slices file would be {} MB, more than the {} MB a sample can be to load again: make the sample shorter, mono or of a lower rate first",
-            mb(bytes),
-            mb(crate::MAX_FILE_BYTES)
-        )));
+    // A file that cannot be loaded again would leave the saved Slicer silent: nothing is made.
+    if let Some(why) = slices_file_unfit(frames, heard.channels.len(), markers.len()) {
+        return Err(Error::BadParam(why));
     }
+    let audio = edit::envelope(&heard, &editor.envelope);
     let stem = edit_stem(file_at(s, i, editor.pad).unwrap_or("")).to_string();
     crate::commands::room_in_rack(s, 1)?;
     // Float, so what is over full scale in the sample (a float file's peaks) is kept as it is heard.
