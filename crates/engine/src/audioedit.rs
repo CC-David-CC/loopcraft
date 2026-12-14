@@ -958,6 +958,12 @@ fn markers_to_pads(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"channel": channel, "pads": pads}))
 }
 
+/// At least the bytes of a float WAV of `frames` frames of `channels` channels with `cues` cue
+/// points: its samples and cue points, and room to spare for its headers.
+pub(crate) fn float_wav_bytes(frames: usize, channels: usize, cues: usize) -> u64 {
+    (frames as u64).saturating_mul(channels as u64).saturating_mul(4).saturating_add((cues as u64).saturating_mul(24)).saturating_add(1024)
+}
+
 /// A Slicer on the editor's sample, cut at its markers. The sample as it is heard in the editor
 /// (with its edits, under its gain envelope) is written as a new file with the markers in it as
 /// cue points, which other audio software reads too, so they stay with it. The edits stay in the
@@ -976,6 +982,16 @@ fn markers_to_slicer(s: &mut Session, _: &Value) -> Result<Value> {
     if markers.len() >= loopcraft_audio::SLICE_KEYS {
         let most = loopcraft_audio::SLICE_KEYS - 1;
         return Err(Error::BadParam(format!("a Slicer plays {} slices at most: keep {most} markers inside the sample, not {}", most + 1, markers.len())));
+    }
+    // A file too large to load again would leave the saved Slicer silent: nothing is written.
+    let bytes = float_wav_bytes(frames, audio.channels.len(), markers.len());
+    if bytes > crate::MAX_FILE_BYTES {
+        let mb = |n: u64| n.div_ceil(1 << 20);
+        return Err(Error::BadParam(format!(
+            "the slices file would be {} MB, more than the {} MB a sample can be to load again: make the sample shorter, mono or of a lower rate first",
+            mb(bytes),
+            mb(crate::MAX_FILE_BYTES)
+        )));
     }
     let stem = edit_stem(file_at(s, i, editor.pad).unwrap_or("")).to_string();
     crate::commands::room_in_rack(s, 1)?;

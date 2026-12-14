@@ -342,6 +342,23 @@ fn a_slicer_from_markers_keeps_peaks_over_full_scale_and_joins_the_group_shown()
 }
 
 #[test]
+fn a_slicer_file_too_large_to_load_again_is_foreseen_before_it_is_written() {
+    use crate::audioedit::float_wav_bytes;
+    // The estimate is never under what is written, and only headers' room over it.
+    for (frames, channels, cues) in [(1, 1, 1), (8000, 2, 3), (4001, 3, 67)] {
+        let audio = AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; frames]; channels] };
+        let cued: Vec<usize> = (1..=cues).collect();
+        let written = loopcraft_audiofile::mark_wav(loopcraft_audiofile::encode_wav(&audio, loopcraft_audiofile::WavFormat::Float32), &cued).len() as u64;
+        let foreseen = float_wav_bytes(frames, channels, cues);
+        assert!(foreseen >= written && foreseen - written <= 1024, "{frames}×{channels}, {cues} cues: {written} written, {foreseen} foreseen");
+    }
+    // Half an hour of four channels at 96 kHz: under 2 GiB as 24-bit PCM, over it as float.
+    let limit = crate::MAX_FILE_BYTES;
+    assert!(float_wav_bytes(30 * 60 * 96_000, 4, 3) > limit && 30 * 60 * 96_000 * 4 * 3 < limit);
+    assert!(float_wav_bytes((limit / 8 - 1024) as usize, 2, 67) <= limit && float_wav_bytes(usize::MAX, 2, 0) > limit);
+}
+
+#[test]
 fn no_more_markers_go_to_a_slicer_than_it_has_keys_for() {
     let (mut s, dir, _) = session("slicer-keys");
     let keys = loopcraft_audio::SLICE_KEYS;
