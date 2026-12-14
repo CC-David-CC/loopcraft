@@ -28,8 +28,14 @@ fn wide_sizes(bytes: &[u8]) -> Vec<([u8; 4], u64)> {
     // riffSize, dataSize and sampleCount (8 bytes each), then the table: its length and entries
     // of an id and an 8-byte size.
     let table = u32_at(ds64, 24).map_or(0, |n| n as usize).min(MAX_TABLE);
-    let entries =
-        ds64.get(28..).unwrap_or_default().chunks_exact(12).take(table).filter_map(|entry| Some((entry.get(..4)?.try_into().ok()?, u64_at(entry, 4)?)));
+    let entries = ds64
+        .get(28..)
+        .unwrap_or_default()
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .take(table)
+        .filter_map(|entry| Some((entry.get(..4)?.try_into().ok()?, u64_at(entry, 4)?)));
     u64_at(ds64, 8).map(|data| (*b"data", data)).into_iter().chain(entries).collect()
 }
 
@@ -83,7 +89,7 @@ pub fn wav_markers(bytes: &[u8]) -> Vec<usize> {
         .filter(|(id, _)| *id == b"cue ")
         .flat_map(|(_, body)| {
             let count = u32_at(body, 0).map_or(0, |n| n as usize);
-            body.get(4..).unwrap_or_default().chunks_exact(POINT).take(count)
+            body.get(4..).unwrap_or_default().as_chunks::<POINT>().0.iter().take(count)
         })
         .filter_map(|point| usize::try_from(u32_at(point, 20)?).ok())
         .take(MAX_CUES)
