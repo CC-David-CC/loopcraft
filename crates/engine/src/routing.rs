@@ -355,12 +355,17 @@ fn renumber(s: &mut Session, order: &[Option<usize>]) {
 
 /// Passes everything that names an automation target through `keep`, which renumbers the target
 /// in place or says that what it named is gone: then the controller link goes, a Peak Controller's
-/// link, the automation clip with its playlist clips, and what the session remembered of it.
+/// link and a control surface control's link, the automation clip with its playlist clips, and what
+/// the session remembered of it.
 pub(crate) fn retarget(s: &mut Session, mut keep: impl FnMut(&mut Target) -> bool) {
     let project = s.edit();
     project.controllers.retain_mut(|link| keep(&mut link.target));
     for slot in project.mixer.iter_mut().flat_map(|insert| &mut insert.effects) {
         slot.link = slot.link.take().and_then(|mut target| keep(&mut target).then_some(target));
+    }
+    // A control of the control surface stays, linked to nothing.
+    for control in &mut project.surface {
+        control.target = control.target.take().and_then(|mut target| keep(&mut target).then_some(target));
     }
     // Automation clips are addressed by index too: the playlist follows the ones that stay.
     let mut kept = 0;
@@ -1131,10 +1136,12 @@ mod tests {
         assert_eq!(link(&s), Some(((7, 0), None)));
 
         // "Link to…": the controller waits, and the next parameter that is tweaked is its target
-        // (not a knob of its own, and not the tempo), as one undo step of its own.
+        // (not a knob or the switch of its own, and not the tempo), as one undo step of its own.
         assert_eq!(run(&mut s, "mixer.linkEffect", json!({"insert": 7, "slot": 0, "learn": true})), json!({"waiting": true}));
         assert_eq!(s.inspect()["controllers"]["linking"], json!([7, 0]));
         run(&mut s, "mixer.effect", json!({"insert": 7, "slot": 0, "param": "base", "value": 0.5}));
+        run(&mut s, "mixer.effect", json!({"insert": 7, "slot": 0, "enabled": false}));
+        run(&mut s, "mixer.effect", json!({"insert": 7, "slot": 0, "enabled": true}));
         run(&mut s, "transport.tempo", json!({"bpm": 120}));
         assert_eq!((s.controllers.linking, link(&s)), (Some((7, 0)), Some(((7, 0), None))));
         run(&mut s, "mixer.set", json!({"insert": 3, "volume": 0.9}));

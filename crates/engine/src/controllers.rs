@@ -4,7 +4,7 @@
 //!
 //! [`tweaked`] runs after every command and recognises the ones that set a parameter (volume, pan
 //! and pitch of channels, their note settings, volume, pan and sends of mixer tracks, plugin
-//! parameters, effect mix, the tempo), so no control has to report what it changed. A link ([`ControllerLink`]) is project data: its target is one of
+//! parameters, effect mix and switch, the tempo, a control of the control surface), so no control has to report what it changed. A link ([`ControllerLink`]) is project data: its target is one of
 //! the project's channels or mixer tracks. The switches belong to the machine and are kept with
 //! the preferences.
 //!
@@ -196,6 +196,7 @@ pub(crate) fn target_of(s: &Session, id: &str, p: &Value) -> Option<Target> {
     let insert = || index(p, "insert", s.insert).ok();
     Some(match id {
         "transport.tempo" => Target::Tempo,
+        "surface.move" => s.project.surface.get(index(p, "control", usize::MAX).ok()?)?.target.clone()?,
         "channel.set" if set("volume") => Target::ChannelVolume { channel: channel()?.id },
         "channel.set" if set("pan") => Target::ChannelPan { channel: channel()?.id },
         "channel.set" if set("pitch") => Target::ChannelPitch { channel: channel()?.id },
@@ -219,6 +220,8 @@ pub(crate) fn target_of(s: &Session, id: &str, p: &Value) -> Option<Target> {
             match s.project.mixer.get(insert)?.effects.get(slot)? {
                 fx if p.get("param").is_some() => Target::EffectParam { insert, slot, param: param_index(fx.plugin.kind, p)? },
                 _ if set("mix") => Target::EffectMix { insert, slot },
+                // Its switch: what a button of the control surface switches.
+                _ if flag(p, "enabled").is_some() => Target::EffectEnabled { insert, slot },
                 _ => return None,
             }
         }
@@ -236,7 +239,7 @@ pub(crate) fn tweaked(s: &mut Session, id: &str, p: &Value) {
     }
     s.controllers.last_tweaked = Some(Tweak { target: target.clone(), label });
     // A Peak Controller that waits takes it, unless it is a knob of its own or nothing it can drive.
-    let own = |at: (usize, usize)| matches!(target, Target::EffectMix { insert, slot } | Target::EffectParam { insert, slot, .. } if (insert, slot) == at);
+    let own = |at: (usize, usize)| matches!(target, Target::EffectMix { insert, slot } | Target::EffectEnabled { insert, slot } | Target::EffectParam { insert, slot, .. } if (insert, slot) == at);
     if let Some((insert, slot)) = s.controllers.linking.filter(|at| !own(*at) && s.project.can_link(&target)) {
         s.controllers.linking = None;
         // Its own command: an undo step, and at the renderer. What waited may be gone by now: then nothing is linked.
@@ -441,7 +444,7 @@ mod tests {
         assert_eq!(PluginKind::DrumSynth.params()[drum::DECAY].name, "Decay");
         run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "reverb"}));
         run(&mut s, "mixer.effect", json!({"insert": 1, "slot": 0, "enabled": false}));
-        assert_eq!(label(&s), Some("Tempo"), "switching an effect off is no tweak");
+        assert_eq!(label(&s), Some("Reverb on/off"), "an effect's switch is a parameter too");
         run(&mut s, "mixer.effect", json!({"insert": 1, "slot": 0, "mix": 0.5}));
         assert_eq!(label(&s), Some("Reverb mix"));
         run(&mut s, "mixer.effect", json!({"insert": 1, "slot": 0, "param": "wet", "value": 0.5}));

@@ -302,7 +302,7 @@ fn a_copy_let_go_off_the_audio_thread_is_not_told_to_stop_processing_there() {
     let synth = std::thread::spawn(|| {
         let mut synth = load("test.synth", &[]);
         let (mut l, mut r) = (vec![0.0; 32], vec![0.0; 32]);
-        synth.process(&[], &mut l, &mut r);
+        synth.process(&[], &Transport::default(), &mut l, &mut r);
         synth
     })
     .join()

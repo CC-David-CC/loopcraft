@@ -130,6 +130,7 @@ impl Live {
                 info: Default::default(),
                 title: String::new(),
                 controllers: Vec::new(),
+                surface: Vec::new(),
                 arrangements: Vec::new(),
                 ..*project
             };

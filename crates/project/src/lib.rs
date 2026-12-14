@@ -23,7 +23,10 @@ pub use plugins::{
     freq_shifter, granular, imager, lofi, loudness, maximizer, multiband, osc3, parametric_eq, peak_controller, pitch_shifter, sampler, shaper, slicer,
     soundfont, strings, stutter, tone_gen, tuner, vocoder, wavetable,
 };
-pub use sanitise::{CLIP_GAIN_DB, MAX_ARRANGEMENTS, MAX_CHANNELS, MAX_EFFECTS, MAX_INSERTS, MAX_LINKS, MAX_PATH, MAX_POINTS, MAX_TICK, MAX_TRACKS, VERSION};
+pub use sanitise::{
+    CLIP_GAIN_DB, MAX_ARRANGEMENTS, MAX_CHANNELS, MAX_EFFECTS, MAX_INSERTS, MAX_LINKS, MAX_PATH, MAX_POINTS, MAX_SURFACE, MAX_SURFACE_NAME, MAX_TICK,
+    MAX_TRACKS, VERSION,
+};
 pub use settings::{ARPS, ChannelSettings, DIVISIONS, Setting, division};
 
 /// Ticks per quarter note.
@@ -445,6 +448,30 @@ pub struct ControllerLink {
     pub target: Target,
 }
 
+/// What a control of the user's own control surface looks like and how it moves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ControlKind {
+    /// Turned: sweeps its parameter across its range.
+    #[default]
+    Knob,
+    /// Pushed up and down: sweeps its parameter across its range.
+    Slider,
+    /// Pressed: switches its parameter between the bottom and the top of its range.
+    Button,
+}
+
+/// A control of the control surface (Tools ▸ Control creator): a knob, slider or button the user
+/// named, which moves `target` across its range as a linked hardware controller does. Linked to
+/// nothing, it moves nothing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SurfaceControl {
+    pub kind: ControlKind,
+    pub name: String,
+    pub target: Option<Target>,
+}
+
 impl Project {
     fn channel(&self, id: u32) -> Option<&Channel> {
         self.channels.iter().find(|c| c.id == id)
@@ -808,6 +835,8 @@ pub struct Project {
     /// MIDI remote control: which controller moves which parameter. Kept with the project, as the
     /// targets are its channels and mixer tracks.
     pub controllers: Vec<ControllerLink>,
+    /// The control surface built in Tools ▸ Control creator, in the order it lays its controls out.
+    pub surface: Vec<SurfaceControl>,
     /// Every arrangement of the song, in the playlist's order; at least one. A file from before
     /// there were several loads as one.
     pub arrangements: Vec<Arrangement>,
@@ -844,6 +873,7 @@ impl Default for Project {
             info: ProjectInfo::default(),
             mixer: vec![Insert::default(); DEFAULT_INSERTS],
             controllers: Vec::new(),
+            surface: Vec::new(),
             arrangements: vec![Arrangement { name: "Arrangement 1".into(), ..Arrangement::default() }],
             arrangement: 0,
             jumps: perform::Quantize::None,
