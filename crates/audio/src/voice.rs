@@ -22,6 +22,9 @@ const MAX_BEND: f32 = 48.0;
 /// The furthest a portamento note starts from its own key ([`Voice::glide_in`]): from one end
 /// of the keyboard to the other, with the fine pitch of both notes. Its pitch stays on the keyboard.
 const MAX_GLIDE_IN: f32 = 130.0;
+/// The most steps a plucked string takes in a frame: what [`MAX_BEND`] at twice the master pitch
+/// asks of it. Further above its key (a portamento note's start) its read place jumps the rest.
+const PLUCK_STEPS: f32 = 64.0;
 /// How long the step at a loop seam takes to fade out, in seconds.
 const SEAM_SECS: f32 = 0.005;
 /// The most regions of a SoundFont preset one note sounds (a stereo pair, twice over).
@@ -1059,14 +1062,11 @@ impl Voice {
 
     /// At its first frame, the voice of a portamento note ([`Voice::porta_in`]) starts at `from`
     /// (semitones; none when not finite), as far as the whole keyboard lies from its key
-    /// ([`MAX_GLIDE_IN`]), and glides to the pitch it was given. A plucked string, whose work a
-    /// frame grows with how far above its key it plays, starts no further above it than any
-    /// other glide takes it ([`MAX_BEND`]).
+    /// ([`MAX_GLIDE_IN`]), and glides to the pitch it was given.
     pub fn glide_in(&mut self, from: f32) {
         let Some(frames) = self.porta_in.take().filter(|_| from.is_finite()) else { return };
         let to = self.bend;
-        let above = if matches!(self.src, Source::Pluck { .. }) { MAX_BEND } else { MAX_GLIDE_IN };
-        self.bend = (from - f32::from(self.key)).clamp(-MAX_GLIDE_IN, above);
+        self.bend = (from - f32::from(self.key)).clamp(-MAX_GLIDE_IN, MAX_GLIDE_IN);
         self.ratio = key_ratio(self.bend);
         self.glide(self.delay, to, frames);
     }
@@ -1298,10 +1298,16 @@ impl Source {
                 filter.0.process(x, filter.1, filter.2).0
             }
             Source::Pluck { line, idx, feedback, damp, rate, last, phase, out } => {
-                // The string takes `bend` steps a frame (at most 2^(MAX_BEND/12) times the master pitch, a portamento note's start included: [`Voice::glide_in`]); the output is
-                // read between its last two.
+                // The string takes `bend` steps a frame; the output is read between its last two.
+                // Past [`PLUCK_STEPS`] a frame (a portamento note starting far above its key:
+                // [`Voice::glide_in`]) the read place jumps the rest, so a frame's work is bounded.
                 let n = line.len();
                 *phase += bend * *rate;
+                if n > 0 && *phase > PLUCK_STEPS {
+                    let skip = (*phase - PLUCK_STEPS).floor();
+                    *idx = (*idx + skip as usize % n) % n;
+                    *phase -= skip;
+                }
                 while *phase >= 1.0 {
                     *phase -= 1.0;
                     // (`idx` is inside the line, so the place after it is the next or the first.)

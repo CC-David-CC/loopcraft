@@ -1823,42 +1823,41 @@ impl Renderer {
         self.touches.clear();
     }
 
+    /// What happens at block frame `at` (of the block of `frames` from frame `clock` of the
+    /// renderer's clock) before the voices play it, the block being played up to there: the
+    /// legato notes that take over a voice since `since` (of `self.handoffs[..due]`), and the
+    /// voices that start there, those started first first. Each is kept in mind as what its
+    /// channel plays from there ([`Struck`]), a legato note only when its voice has sounded up to
+    /// it; a portamento note's voice first finds the note before it to glide in from. Answers
+    /// the next block frame at which something does (`frames` for none). Nothing is allocated.
+    fn onsets_at(&mut self, channels: &[Channel], clock: u64, (since, at): (u64, usize), frames: usize, due: usize) -> usize {
+        let frame = clock + at as u64;
+        // (The queue is in the order of its frames.)
+        let handoffs = self.handoffs.get(..due).unwrap_or_default();
+        let (first, after) = (handoffs.partition_point(|h| h.at < since), handoffs.partition_point(|h| h.at <= frame));
+        for h in handoffs.get(first..after).unwrap_or_default().iter().filter(|h| h.note) {
+            let v = self.voices.iter().find(|v| v.id == h.voice);
+            if let (Some(v), Some((semis, _))) = (v, h.glide)
+                && let Some(ch) = channels.get(v.channel)
+            {
+                remember(&mut self.struck, ch.id, h.at, f32::from(v.key) + semis);
+            }
+        }
+        for v in self.voices.iter_mut().filter(|v| v.onset && v.delay <= at) {
+            v.onset = false;
+            let Some(ch) = channels.get(v.channel) else { continue };
+            let pitch = v.pitch();
+            v.glide_in(glided_from(&self.struck, ch.id, frame));
+            remember(&mut self.struck, ch.id, frame, pitch);
+        }
+        let voice = self.voices.iter().filter(|v| v.onset && v.delay > at).map(|v| v.delay).min();
+        let legato = handoffs.get(after..).unwrap_or_default().iter().find(|h| h.note).map(|h| (h.at - clock) as usize);
+        voice.into_iter().chain(legato).min().unwrap_or(frames).min(frames)
+    }
+
     /// Renders the block of `project` as `live` has its channels, mixer and tempo (the project
     /// itself, or its copy with automation written in). Answers how many effect chains had to be
     /// made here, for want of having been staged.
-    /// The notes that start in the block of `frames` from frame `clock` of the renderer's clock,
-    /// and the legato notes that take over a voice in it (in `self.handoffs[..due]`), in the order
-    /// of their frames whichever voices play them: each is kept in mind as what its channel plays
-    /// from there, and a portamento note there first finds the note before it to glide in from
-    /// ([`Struck`]). Of notes at one frame, those started first go first. Nothing is allocated.
-    fn onsets(&mut self, channels: &[Channel], clock: u64, frames: usize, due: usize) {
-        let mut legato = 0;
-        loop {
-            let first = self.voices.iter().enumerate().filter(|(_, v)| v.onset && v.delay < frames).min_by_key(|(i, v)| (v.delay, *i));
-            let first = first.map(|(i, v)| (clock + v.delay as u64, i));
-            let taken = self.handoffs.get(legato..due).and_then(|hs| hs.iter().position(|h| h.note)).map(|p| legato + p);
-            let handoff = taken.and_then(|p| self.handoffs.get(p)).copied();
-            if let Some((at, i)) = first.filter(|(at, _)| handoff.is_none_or(|h| *at <= h.at)) {
-                let Some(v) = self.voices.get_mut(i) else { return };
-                v.onset = false;
-                let Some(ch) = channels.get(v.channel) else { continue };
-                let pitch = v.pitch();
-                v.glide_in(glided_from(&self.struck, ch.id, at));
-                remember(&mut self.struck, ch.id, at, pitch);
-            } else if let Some(h) = handoff {
-                legato = taken.map_or(due, |p| p + 1);
-                let v = self.voices.iter().find(|v| v.id == h.voice);
-                if let (Some(v), Some((semis, _))) = (v, h.glide)
-                    && let Some(ch) = channels.get(v.channel)
-                {
-                    remember(&mut self.struck, ch.id, h.at, f32::from(v.key) + semis);
-                }
-            } else {
-                return;
-            }
-        }
-    }
-
     fn block(&mut self, out: &mut [f32], project: &Project, live: &Project) -> u32 {
         let frames = out.len() / 2;
         let inserts = project.mixer.len().max(1);
@@ -1900,47 +1899,64 @@ impl Renderer {
         // The legato notes' glides and filters and the slides that take over in this block.
         let clock = self.elapsed;
         let due = self.handoffs.partition_point(|h| h.at < clock + frames as u64);
-        self.onsets(channels, clock, frames, due);
-        let (bufs, spare, bends, gates) = (&mut self.mix.bufs, &mut self.spare, &self.bends, &mut self.gates);
-        let handoffs = self.handoffs.get(..due).unwrap_or_default();
-        self.voices.retain_mut(|v| {
-            let id = v.id;
-            let mut mine = handoffs.iter().filter(move |h| h.voice == id).peekable();
-            let mut sound = || {
-                let ch = channels.get(v.channel)?;
-                v.follow(ch);
-                v.clock(at, song.tps, tempo);
-                let (pl, pr) = pan_gains(ch.pan + v.pan);
-                let gain = ch.volume.clamp(0.0, 2.0) * v.vel;
-                let [l, r] = bufs.get_mut(if ch.insert < inserts { ch.insert } else { 0 })?;
-                let start = v.delay.min(frames);
-                v.delay -= start;
-                // The channel's pitch wheel glides across the block as the master pitch does.
-                let [bent, bending] = bends.get(v.channel).copied().unwrap_or([1.0; 2]);
-                let bend_glide = (bending - bent) / frames.max(1) as f32;
-                for (i, (l, r)) in l.iter_mut().zip(r.iter_mut()).enumerate().skip(start) {
-                    while let Some(h) = mine.next_if(|h| h.at <= clock + i as u64) {
-                        if let Some(shift) = h.shift {
-                            v.hand_over(ch, shift);
-                        }
-                        if let Some((semis, glide_frames)) = h.glide {
-                            v.glide(0, semis, glide_frames);
-                        }
+        // The block is played in stretches, each up to the next frame a note starts or a legato
+        // note takes over at, so what each channel plays is kept in mind in the order it sounds.
+        let (mut lo, mut since) = (0, 0);
+        while lo < frames || lo == 0 {
+            let hi = self.onsets_at(channels, clock, (since, lo), frames, due);
+            since = clock + lo as u64 + 1;
+            let (bufs, spare, bends, gates) = (&mut self.mix.bufs, &mut self.spare, &self.bends, &mut self.gates);
+            let handoffs = self.handoffs.get(..due).unwrap_or_default();
+            self.voices.retain_mut(|v| {
+                // (`delay` is the block frame the voice starts at until the block has been played.)
+                let (id, start) = (v.id, v.delay.max(lo));
+                // What takes the voice over from where it is in the block; in its first stretch, all before it too.
+                let from_frame = if v.delay >= lo { 0 } else { clock + lo as u64 };
+                let mut mine = handoffs.iter().filter(move |h| h.voice == id && h.at >= from_frame).peekable();
+                let mut sound = || {
+                    let ch = channels.get(v.channel)?;
+                    if lo == 0 {
+                        v.follow(ch);
+                        v.clock(at, song.tps, tempo);
                     }
-                    // (Standing still, `glide` is 0 and this is `from` to the bit.)
-                    let (a, b) = v.next_at((from + glide * i as f32) * (bent + bend_glide * i as f32))?;
-                    *l += a * gain * pl;
-                    *r += b * gain * pr;
+                    let (pl, pr) = pan_gains(ch.pan + v.pan);
+                    let gain = ch.volume.clamp(0.0, 2.0) * v.vel;
+                    let [l, r] = bufs.get_mut(if ch.insert < inserts { ch.insert } else { 0 })?;
+                    // The channel's pitch wheel glides across the block as the master pitch does.
+                    let [bent, bending] = bends.get(v.channel).copied().unwrap_or([1.0; 2]);
+                    let bend_glide = (bending - bent) / frames.max(1) as f32;
+                    let stretch = l.iter_mut().zip(r.iter_mut()).enumerate().take(hi).skip(start);
+                    for (i, (l, r)) in stretch {
+                        while let Some(h) = mine.next_if(|h| h.at <= clock + i as u64) {
+                            if let Some(shift) = h.shift {
+                                v.hand_over(ch, shift);
+                            }
+                            if let Some((semis, glide_frames)) = h.glide {
+                                v.glide(v.delay, semis, glide_frames);
+                            }
+                        }
+                        // (Standing still, `glide` is 0 and this is `from` to the bit.)
+                        let (a, b) = v.next_at((from + glide * i as f32) * (bent + bend_glide * i as f32))?;
+                        *l += a * gain * pl;
+                        *r += b * gain * pr;
+                    }
+                    Some(())
+                };
+                let sounding = sound().is_some();
+                if !sounding {
+                    v.reclaim(spare);
+                    unvoice(gates, v);
                 }
-                Some(())
-            };
-            let sounding = sound().is_some();
-            if !sounding {
-                v.reclaim(spare);
-                unvoice(gates, v);
+                sounding
+            });
+            if hi <= lo {
+                break;
             }
-            sounding
-        });
+            lo = hi;
+        }
+        for v in &mut self.voices {
+            v.delay -= v.delay.min(frames);
+        }
         self.handoffs.drain(..due);
         self.elapsed += frames as u64;
         self.horizon = 0;

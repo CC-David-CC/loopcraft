@@ -488,17 +488,57 @@ fn a_note_played_while_porta_was_off_is_glided_from_when_it_sounds() {
 }
 
 #[test]
-fn a_plucked_string_glides_in_from_no_further_above_than_any_glide_takes_it() {
-    // G9 then a flagged C-1: a string started ten octaves up would take a thousand steps a frame.
-    let mut plucked = tone(&[("porta", 250.0)]);
-    plucked.plugin = Plugin::new(PluginKind::Pluck);
-    let p = project(vec![(plucked, vec![at(0, 1, 127), Note { porta: true, ..at(2, 8, 0) }])]);
-    let mut r = Renderer::new(Arc::new(p), bank(), SR as f32);
-    r.play();
-    // 50 ms into its glide down: from G9 itself it would still be some hundred semitones up.
-    live(&mut r, 1200, 0.3);
+fn a_plucked_string_glides_in_from_the_whole_keyboard_away_at_a_bounded_cost() {
+    // Eight strings, each G9 then a flagged C-1 at 0.25 s: started ten octaves up, a string
+    // would take a thousand steps a frame.
+    let strings = |porta: bool| {
+        let mut plucked = tone(&[("porta", 250.0)]);
+        plucked.plugin = Plugin::new(PluginKind::Pluck);
+        let mut r = Renderer::new(
+            Arc::new(project((0..8).map(|_| (plucked.clone(), vec![at(0, 1, 127), Note { porta, ..at(2, 8, 0) }])).collect())),
+            bank(),
+            SR as f32,
+        );
+        r.play();
+        live(&mut r, 1200, 0.25);
+        r
+    };
+    let mut r = strings(true);
+    // 50 ms into its glide down from G9 itself, a fifth of the way.
+    let heard = live(&mut r, 1200, 0.05);
     let low = r.voices.iter().find(|v| v.key == 0).map(|v| v.pitch());
-    assert!(low.is_some_and(|pitch| 30.0 < pitch && pitch <= 48.0), "from four octaves above its key at most: {low:?}");
+    assert!(low.is_some_and(|pitch| 95.0 < pitch && pitch < 110.0), "from G9: {low:?}");
+    assert!(heard.channels[0].iter().all(|s| s.is_finite() && s.abs() <= 1.0) && energy(&heard, 0.0, 0.05) > 0.0, "and heard");
+    // Over the first 50 ms of the glide, the steepest, its work stays within a few times a
+    // string played at its own pitch (the quickest of five tries of each).
+    let time = |porta: bool| {
+        let tries = (0..5).map(|_| {
+            let mut r = strings(porta);
+            let started = std::time::Instant::now();
+            live(&mut r, 1200, 0.05);
+            started.elapsed().as_secs_f64()
+        });
+        tries.fold(f64::INFINITY, f64::min)
+    };
+    let (gliding, plain) = (time(true), time(false));
+    assert!(gliding < plain * 20.0, "{gliding} s against {plain} s");
+}
+
+#[test]
+fn a_legato_note_its_voice_never_reaches_is_never_glided_from() {
+    // A tenth of a second of sample, its note held a step and a half: the voice has ended when C6
+    // takes it over at 0.25 s, so C5 is the last the channel played. All in one block.
+    let mut bank = SampleBank::new();
+    bank.insert("short".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![(0..SR / 10).map(|i| (i as f32 * 0.1).sin() * 0.5).collect()] }));
+    let mut sampler = Plugin::new(PluginKind::Sampler);
+    sampler.sample = "short".into();
+    let channel = Channel { plugin: sampler, volume: 1.0, ..channel(&[("mono", 1.0), ("porta", 250.0)]) };
+    let p = project(vec![(channel, vec![at(0, 3, 60), at(2, 2, 72)])]);
+    let id = p.channels[0].id;
+    let mut r = Renderer::new(Arc::new(p), Arc::new(bank), SR as f32);
+    r.play();
+    live(&mut r, 12000, 0.5);
+    assert_eq!(glided_from(&r.struck, id, u64::MAX), 60.0);
 }
 
 #[test]
