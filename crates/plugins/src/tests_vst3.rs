@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use loopcraft_audio::hosted::{Note, Plugin as Played, Touch, Transport};
 use vst3::Steinberg::Vst::{
-    AudioBusBuffers, BusDirection, BusDirections_, BusInfo, Event, Event_, IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentTrait, IComponentVtbl,
-    IEventListTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait, IoMode, MediaType, MediaTypes_, ParamID,
-    ProcessContext, ProcessContext_, ProcessData, ProcessSetup, RoutingInfo, SpeakerArr, SpeakerArrangement,
+    AudioBusBuffers, BusDirection, BusDirections, BusDirections_, BusInfo, Event, Event_, IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentTrait,
+    IComponentVtbl, IEventListTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait, IoMode, MediaType, MediaTypes,
+    MediaTypes_, ParamID, ProcessContext, ProcessContext_, ProcessData, ProcessSetup, RoutingInfo, SpeakerArr, SpeakerArrangement,
 };
 use vst3::Steinberg::{
     FIDString, FUnknown, FUnknownVtbl, IBStream, IBStreamTrait, IPluginBase, IPluginBaseTrait, IPluginBaseVtbl, IPluginFactory, IPluginFactoryTrait,
@@ -77,14 +77,17 @@ impl IComponentTrait for Stand {
         kResultOk
     }
     unsafe fn getBusCount(&self, kind: MediaType, dir: BusDirection) -> int32 {
-        // The constants are `i32` on Windows and `u32` elsewhere: compared as `i64` on both.
-        let (audio, events) = (MediaTypes_::kAudio as i64, MediaTypes_::kEvent as i64);
-        let (input, output) = (BusDirections_::kInput as i64, BusDirections_::kOutput as i64);
-        match (i64::from(kind), i64::from(dir)) {
-            (k, d) if k == audio && d == output => 1,
-            (k, d) if k == audio && d == input => i32::from(!self.instrument),
-            (k, d) if k == events && d == input => i32::from(self.instrument),
-            _ => 0,
+        // The C enums are u32 on Unix and i32 on Windows MSVC: widened to i64, both sides compare
+        // alike everywhere, with no cast that one platform needs and the other finds redundant.
+        let is = |media: MediaTypes, direction: BusDirections| i64::from(kind) == i64::from(media) && i64::from(dir) == i64::from(direction);
+        if is(MediaTypes_::kAudio, BusDirections_::kOutput) {
+            1
+        } else if is(MediaTypes_::kAudio, BusDirections_::kInput) {
+            i32::from(!self.instrument)
+        } else if is(MediaTypes_::kEvent, BusDirections_::kInput) {
+            i32::from(self.instrument)
+        } else {
+            0
         }
     }
     unsafe fn getBusInfo(&self, kind: MediaType, dir: BusDirection, _index: int32, bus: *mut BusInfo) -> tresult {
