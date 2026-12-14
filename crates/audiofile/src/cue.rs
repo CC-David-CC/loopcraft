@@ -90,43 +90,61 @@ fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
 enum Layout {
     /// Every frame on its own (PCM, float, A-law, µ-law): a point's sample offset is its frame.
     Frames,
-    /// Blocks of `bytes` each holding `frames` frames (IMA and Microsoft ADPCM): a point's block
-    /// start is the byte its block starts at in the data, its sample offset a frame in that block.
-    Blocks { bytes: usize, frames: usize },
+    /// `count` blocks of `bytes` each holding `frames` frames (IMA and Microsoft ADPCM): a point's
+    /// block start is the byte its block starts at in the data chunk, its sample offset a frame in
+    /// that block.
+    Blocks { bytes: usize, frames: usize, count: usize },
 }
 
 /// The layout the `fmt ` chunk gives, from its format tag, block align and, for ADPCM, the
-/// samples per block of its extension. `Frames` for a file without one (no frame is moved where
-/// nothing says how); `None` for a format whose blocks are not known or are given as empty, whose
-/// points cannot be placed.
+/// samples per block of its extension and the whole blocks of the data chunk. `Frames` for a file
+/// without one (no frame is moved where nothing says how); `None` for a format whose blocks are not
+/// known, and for ADPCM whose samples per block are not the frames a decoder makes of a block of
+/// that size (or whose blocks are empty), whose points cannot be placed.
 fn layout(bytes: &[u8]) -> Option<Layout> {
     let Some((_, fmt)) = chunks(bytes).find(|(id, _)| *id == b"fmt ") else {
         return Some(Layout::Frames);
     };
-    match u16_at(fmt, 0)? {
+    let tag = u16_at(fmt, 0)?;
+    match tag {
         // PCM, IEEE float, A-law, µ-law, and the extensible header, which holds PCM or float.
         0x0001 | 0x0003 | 0x0006 | 0x0007 | 0xFFFE => Some(Layout::Frames),
-        // Microsoft ADPCM, IMA ADPCM: the block align, then (after the bits per sample and the
-        // extension's size, at least 2) the samples per block.
+        // Microsoft ADPCM, IMA ADPCM: the channels, the block align, 4 bits per sample, then (after
+        // the extension's size, at least 2) the samples per block.
         0x0002 | 0x0011 => {
-            let bytes = usize::from(u16_at(fmt, 12)?);
+            let channels = usize::from(u16_at(fmt, 2)?);
+            let align = usize::from(u16_at(fmt, 12)?);
             let frames = usize::from(u16_at(fmt, 18).filter(|_| u16_at(fmt, 16).is_some_and(|size| size >= 2))?);
-            (bytes > 0 && frames > 0).then_some(Layout::Blocks { bytes, frames })
+            if channels == 0 || u16_at(fmt, 14)? != 4 {
+                return None;
+            }
+            // A block opens with a header for each channel (7 bytes holding two samples for
+            // Microsoft ADPCM, 4 holding one for IMA); every byte after it holds two samples of
+            // one channel.
+            let (header, held) = if tag == 0x0002 { (7, 2) } else { (4, 1) };
+            // (A block shorter than its headers is none; one at least that long is never empty.)
+            let decoded = (align.checked_sub(header * channels)? * 2 / channels).checked_add(held)?;
+            if frames != decoded {
+                return None;
+            }
+            let data = chunks(bytes).find(|(id, _)| *id == b"data").map_or(0, |(_, body)| body.len());
+            Some(Layout::Blocks { bytes: align, frames, count: data / align })
         }
         _ => None,
     }
 }
 
 /// The frame a cue point marks under `layout`: its sample offset, or for blocks the frames of the
-/// blocks before its own and its offset in that one. `None` for a point that is not at the start
-/// of a block or is past its end.
+/// blocks before its own and its offset in that one. `None` for a block point that is not in the
+/// data chunk at its start (the one audio chunk read), not at the start of a whole block of it, or
+/// past the end of its block.
 fn frame(point: &[u8], layout: Layout) -> Option<usize> {
     let offset = usize::try_from(u32_at(point, 20)?).ok()?;
     match layout {
         Layout::Frames => Some(offset),
-        Layout::Blocks { bytes, frames } => {
+        Layout::Blocks { bytes, frames, count } => {
             let start = usize::try_from(u32_at(point, 16)?).ok()?;
-            if start % bytes != 0 || offset >= frames {
+            if point.get(8..12) != Some(b"data") || u32_at(point, 12)? != 0 || start % bytes != 0 || start / bytes >= count || offset >= frames {
                 return None;
             }
             (start / bytes).checked_mul(frames)?.checked_add(offset)
@@ -345,34 +363,89 @@ mod tests {
         assert!(wav_markers(&[0xFF; 100]).is_empty());
     }
 
-    /// The bytes and frames of a block of [`adpcm`]: a 4-byte header, then 252 bytes of two
-    /// samples each, after the header's own.
+    /// The bytes and frames of a block of IMA ADPCM in [`adpcm`]: a 4-byte header holding one
+    /// sample, then 252 bytes of two samples each.
     const BLOCK: (u32, usize) = (256, 505);
+    const IMA: u16 = 0x0011;
+    const MS: u16 = 0x0002;
 
-    /// A mono IMA ADPCM file put together from the specification, with format tag `tag`: four
-    /// blocks of silence (all zero), then a cue chunk of points (block start, sample offset).
+    /// The frames of a mono block of [`BLOCK`]`.0` bytes: for Microsoft ADPCM a 7-byte header holds
+    /// two samples, then 249 bytes of two samples each.
+    fn per_block(tag: u16) -> usize {
+        if tag == MS { 500 } else { BLOCK.1 }
+    }
+
+    /// A mono ADPCM file put together from the specification, with format tag `tag` (IMA or
+    /// Microsoft, whose extension also holds the standard coefficient table): four blocks of
+    /// silence, then a cue chunk of points (block start, sample offset), in the data chunk at its
+    /// start.
     fn adpcm(tag: u16, points: &[(u32, u32)]) -> Vec<u8> {
+        adpcm_in(tag, per_block(tag) as u16, &points.iter().map(|&(start, offset)| (*b"data", 0, start, offset)).collect::<Vec<_>>())
+    }
+
+    /// [`adpcm`] whose format says `frames` samples a block, with points (chunk, chunk start, block
+    /// start, sample offset).
+    fn adpcm_in(tag: u16, frames: u16, points: &[([u8; 4], u32, u32, u32)]) -> Vec<u8> {
         let (le, le16) = (|n: u32| n.to_le_bytes(), |n: u16| n.to_le_bytes());
-        // Tag, channels, rate, bytes a second, block align, bits, extension size, samples per block.
-        let fmt = [&le16(tag)[..], &le16(1), &le(8000), &le(4055), &le16(BLOCK.0 as u16), &le16(4), &le16(2), &le16(BLOCK.1 as u16)].concat();
+        let coefficients: [(i16, i16); 7] = [(256, 0), (512, -256), (0, 0), (192, 64), (240, 0), (460, -208), (392, -232)];
+        let extension: Vec<u8> = if tag == MS {
+            [&le16(32)[..], &le16(frames), &le16(7)]
+                .into_iter()
+                .flatten()
+                .copied()
+                .chain(coefficients.iter().flat_map(|(a, b)| [a.to_le_bytes(), b.to_le_bytes()].concat()))
+                .collect()
+        } else {
+            [le16(2), le16(frames)].concat()
+        };
+        // Tag, channels, rate, bytes a second, block align, bits, then the extension.
+        let fmt = [&le16(tag)[..], &le16(1), &le(8000), &le(4055), &le16(BLOCK.0 as u16), &le16(4), &extension].concat();
         let cue: Vec<u8> = le(points.len() as u32)
             .into_iter()
-            .chain((1..).zip(points).flat_map(|(id, &(start, offset))| [le(id), le(0), *b"data", le(0), le(start), le(offset)].concat()))
+            .chain(
+                (1..)
+                    .zip(points)
+                    .flat_map(|(id, &(chunk, chunk_start, start, offset))| [le(id), le(0), chunk, le(chunk_start), le(start), le(offset)].concat()),
+            )
             .collect();
-        let data = vec![0; 4 * BLOCK.0 as usize];
+        // A Microsoft ADPCM block's header: predictor 0, the smallest step (16), two silent samples.
+        let header: &[u8] = if tag == MS { &[0, 16, 0, 0, 0, 0, 0] } else { &[] };
+        let block = [header, &vec![0; BLOCK.0 as usize - header.len()]].concat();
+        let data = block.repeat(4);
         let body = [&b"WAVE"[..], b"fmt ", &le(fmt.len() as u32), &fmt, b"data", &le(data.len() as u32), &data, b"cue ", &le(cue.len() as u32), &cue].concat();
         [&b"RIFF"[..], &le(body.len() as u32), &body].concat()
     }
 
     #[test]
     fn adpcm_cue_offsets_count_from_the_start_of_their_block() {
-        // The same offset in the first and the second block, the start of the fourth.
-        let file = adpcm(0x0011, &[(BLOCK.0, 100), (0, 100), (3 * BLOCK.0, 0)]);
-        let audio = decode(file.clone(), Some("wav")).map_err(|e| e.to_string());
-        assert_eq!(audio.map(|audio| audio.frames()), Ok(4 * BLOCK.1), "the fixture decodes, a block to {} frames", BLOCK.1);
-        assert_eq!(wav_markers(&file), [100, BLOCK.1 + 100, 3 * BLOCK.1]);
-        // Microsoft ADPCM gives its samples per block in the same place.
-        assert_eq!(wav_markers(&adpcm(0x0002, &[(BLOCK.0, 100), (0, 100)])), [100, BLOCK.1 + 100]);
+        for tag in [IMA, MS] {
+            let frames = per_block(tag);
+            // The same offset in the first and the second block, the start of the fourth.
+            let file = adpcm(tag, &[(BLOCK.0, 100), (0, 100), (3 * BLOCK.0, 0)]);
+            let audio = decode(file.clone(), Some("wav")).map_err(|e| e.to_string());
+            assert_eq!(audio.map(|audio| audio.frames()), Ok(4 * frames), "the {tag:#x} fixture decodes, a block to {frames} frames");
+            assert_eq!(wav_markers(&file), [100, frames + 100, 3 * frames]);
+        }
+    }
+
+    #[test]
+    fn adpcm_whose_samples_per_block_are_not_its_blocks_has_no_markers() {
+        for (tag, wrong) in [(IMA, 497), (IMA, 506), (MS, 505), (MS, 499)] {
+            assert!(wav_markers(&adpcm_in(tag, wrong, &[(*b"data", 0, BLOCK.0, 100)])).is_empty(), "{tag:#x} saying {wrong} a block");
+        }
+    }
+
+    #[test]
+    fn adpcm_cue_points_outside_the_data_chunk_are_left_out() {
+        let frames = per_block(IMA) as u16;
+        // Only points that name another chunk, start elsewhere in it, or a block past the data.
+        for point in [(*b"slnt", 0, BLOCK.0, 100), (*b"data", 4, BLOCK.0, 100), (*b"data", 0, 4 * BLOCK.0, 0)] {
+            assert!(wav_markers(&adpcm_in(IMA, frames, &[point])).is_empty(), "{point:?}");
+        }
+        // They do not keep a point that can be placed out.
+        let mut points = vec![(*b"slnt", 0, BLOCK.0, 100); MAX_CUES];
+        points.push((*b"data", 0, BLOCK.0, 100));
+        assert_eq!(wav_markers(&adpcm_in(IMA, frames, &points)), [BLOCK.1 + 100]);
     }
 
     #[test]
