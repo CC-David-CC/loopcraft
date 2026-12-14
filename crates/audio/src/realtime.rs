@@ -25,7 +25,7 @@ use crate::fx::{FxChain, kinds};
 use crate::more::Envelope;
 use crate::pdc::{Pdc, Plan};
 use crate::perform::Lane;
-use crate::{Impulses, LeadIn, Load, Renderer, SampleBank, automation_at, sane_rate};
+use crate::{Impulses, LeadIn, Load, Renderer, SampleBank, Struck, automation_at, sane_rate};
 
 /// The frames per block the scratch is made for at least: what the offline renders and most
 /// devices ask for. A device that asks for more has it grow once (and counted).
@@ -241,6 +241,8 @@ pub struct Basis {
     inserts: usize,
     block: usize,
     bounds: (usize, usize, usize),
+    /// The channels the renderer has room to remember the pitches of ([`crate::Struck`]).
+    struck: usize,
 }
 
 /// A change made ready for [`Renderer::install`], and afterwards what it replaced.
@@ -262,6 +264,9 @@ pub struct Staged {
     /// Where each Envelope Controller is now and where it was ([`Basis::moved`]), and the room
     /// [`Renderer::install`] reads their envelopes into before the chains change under them.
     envelopes: (Vec<Moved>, Vec<Envelope>),
+    /// Room to remember the pitches of every channel of the rack, when it has more than there was
+    /// room for ([`crate::Struck`]); what is remembered moves into it.
+    struck: Option<Vec<Struck>>,
 }
 
 /// An Envelope Controller's mixer track and slot in the project staged, and in the one before
@@ -299,7 +304,11 @@ impl Basis {
         ids.sort_unstable();
         let rack = Some((enveloping, ids));
         let envelopes = self.moved(&project);
-        Staged { fx, pdc, scratch, rate: None, lanes, rack, envelopes, project: Some((project.clone(), Live::of(&project), project.bars())) }
+        // Rounded up as the scratch is, and kept to what no project a person makes goes past.
+        let channels = project.channels.len().clamp(1, MAX_READY).next_power_of_two();
+        let struck = (channels > self.struck).then(|| Vec::with_capacity(channels));
+        let project = Some((project.clone(), Live::of(&project), project.bars()));
+        Staged { fx, pdc, scratch, rate: None, lanes, rack, envelopes, project, struck }
     }
 
     /// Makes the renderer ready for an output at `rate`: every effect chain and the impulse
@@ -310,7 +319,7 @@ impl Basis {
         let impulses =
             if self.impulses.rate() == rate { self.impulses.clone() } else { Arc::new(Impulses::build(&self.project, &self.bank, rate, &self.impulses)) };
         let envelopes = self.moved(&self.project);
-        Staged { fx, pdc, scratch, rate: Some((rate, impulses)), project: None, lanes: None, rack: None, envelopes }
+        Staged { fx, pdc, scratch, rate: Some((rate, impulses)), project: None, lanes: None, rack: None, envelopes, struck: None }
     }
 
     fn fit(&self, project: &Project, rate: f32) -> (Vec<FxChain>, Option<Pdc>, Option<Scratch>) {
@@ -369,6 +378,7 @@ impl Renderer {
             inserts: self.mix.bufs.len(),
             block: self.mix.bufs.first().map_or(0, |sides| sides[0].capacity()).max(MIN_BLOCK),
             bounds: (self.mix.spans.capacity(), self.mix.slides.capacity(), self.mix.defers.capacity()),
+            struck: self.struck.capacity(),
         }
     }
 
@@ -447,6 +457,12 @@ impl Renderer {
         }
         if let Some(pdc) = &mut staged.pdc {
             std::mem::swap(&mut self.pdc, pdc);
+        }
+        // (The room made is for more than the renderer remembers, so moving it in allocates nothing.)
+        if let Some(struck) = staged.struck.as_mut().filter(|room| room.capacity() >= self.struck.len()) {
+            struck.clear();
+            struck.append(&mut self.struck);
+            std::mem::swap(&mut self.struck, struck);
         }
         if let Some(scratch) = &mut staged.scratch {
             std::mem::swap(&mut self.mix, scratch);

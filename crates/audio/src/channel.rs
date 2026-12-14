@@ -37,12 +37,14 @@ pub struct Tone {
     pub key: u8,
     pub cutoff: f32,
     pub resonance: f32,
+    /// Whether the note written on it is a portamento note ([`Played::porta`]).
+    pub porta: bool,
 }
 
 impl Tone {
-    /// `key` with its filter left as the instrument has it.
+    /// `key` with its filter left as the instrument has it, not a portamento note.
     pub fn of(key: u8) -> Tone {
-        Tone { key, cutoff: 0.0, resonance: 0.0 }
+        Tone { key, cutoff: 0.0, resonance: 0.0, porta: false }
     }
 
     /// Puts `chord` in order, lowest key first, one tone a key: of two notes on one key, the
@@ -148,7 +150,7 @@ fn own(ch: &Channel, channel: usize, note: &Played, chord: &[Tone], out: &mut Ve
     let len = note.len * f64::from(s.gate());
     let (echoes, echo_time) = (i32::from(s.echoes()), f64::from(division(s.echo_time())));
     // The note at `at` and its echoes, each softer, further up or down and on the other side.
-    let mut emit = |at: f64, key: i32, len: f64, (cutoff, resonance): (f32, f32)| {
+    let mut emit = |at: f64, key: i32, len: f64, (cutoff, resonance): (f32, f32), porta: bool| {
         for e in 0..=echoes {
             let key = u8::try_from(key + i32::from(s.coarse()) + e * i32::from(s.echo_pitch())).ok().filter(|key| *key < 128);
             let (Some(key), true) = (key, out.len() < MAX_EVENTS) else { continue };
@@ -163,15 +165,15 @@ fn own(ch: &Channel, channel: usize, note: &Played, chord: &[Tone], out: &mut Ve
                 cutoff,
                 resonance,
                 len,
-                porta: note.porta,
+                porta,
             });
         }
     };
     let mode = s.arp();
     if mode == 0 {
-        return emit(0.0, i32::from(note.key), len, (note.cutoff, note.resonance));
+        return emit(0.0, i32::from(note.key), len, (note.cutoff, note.resonance), note.porta);
     }
-    let alone = [Tone { key: note.key, cutoff: note.cutoff, resonance: note.resonance }];
+    let alone = [Tone { key: note.key, cutoff: note.cutoff, resonance: note.resonance, porta: note.porta }];
     let keys = if chord.is_empty() { &alone[..] } else { chord };
     // The tones: the chord, octave after octave.
     let tones = keys.len() * usize::from(s.arp_range());
@@ -194,6 +196,6 @@ fn own(ch: &Channel, channel: usize, note: &Played, chord: &[Tone], out: &mut Ve
         let Some(played) = keys.get(tone % keys.len()) else { continue };
         let at = i as f64 * rate;
         let len = (rate * f64::from(s.arp_gate())).min(span - at);
-        emit(at, i32::from(played.key) + 12 * (tone / keys.len()) as i32, len, (played.cutoff, played.resonance));
+        emit(at, i32::from(played.key) + 12 * (tone / keys.len()) as i32, len, (played.cutoff, played.resonance), played.porta);
     }
 }

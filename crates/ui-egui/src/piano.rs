@@ -1,6 +1,6 @@
 //! The piano roll for the selected channel in the selected pattern. The strip along the top picks
-//! the tool (draw, paint, delete, mute, select, slice), whether the notes drawn are portamento
-//! notes, the channel being edited, the scale to
+//! the tool (draw, paint, delete, mute, select, slice), whether the notes drawn are slide or
+//! portamento notes, the channel being edited, the scale to
 //! highlight (and to snap to), whether the other channels' notes show through as ghosts (and can
 //! be grabbed), the chord or scale run the draw tool stamps, the view and the note tools. With the
 //! draw tool, click to add a note, drag to move, drag the right edge to resize; double-click or
@@ -681,9 +681,16 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             app.session.view.piano.tool = tool;
         }
     }
+    // The kind of note drawn: one of the two, or plain notes with both off.
+    let hint = "Slide: the notes drawn and painted glide the notes sounding under them to their pitch, and start no sound";
+    if caption_key(app, ui, &p, "piano.slide", cell(36.0), "Slide", set.slide, hint).clicked() {
+        let piano = &mut app.session.view.piano;
+        (piano.slide, piano.porta) = (!set.slide, false);
+    }
     let hint = "Portamento: the notes drawn and painted glide in from the note played before them, over the channel's Porta time";
-    if caption_key(app, ui, &p, "piano.porta", cell(42.0), "Porta", set.porta, hint).clicked() {
-        app.session.view.piano.porta = !set.porta;
+    if caption_key(app, ui, &p, "piano.porta", cell(36.0), "Porta", set.porta, hint).clicked() {
+        let piano = &mut app.session.view.piano;
+        (piano.porta, piano.slide) = (!set.porta, false);
     }
     cell(8.0);
     let names: Vec<&str> = project.channels.iter().map(|c| c.name.as_str()).collect();
@@ -1152,7 +1159,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             (_, None) => {
                 let (start, pitch) = (snap(tick_of(origin.x), snap_to), in_key(key_of(origin.y)));
                 let painting = tool == Tool::Paint && resp.drag_started();
-                let mut params = json!({"channel": channel, "start": start, "key": pitch, "len": app.piano.note_len, "porta": set.porta});
+                let mut params = json!({"channel": channel, "start": start, "key": pitch, "len": app.piano.note_len, "slide": set.slide, "porta": set.porta});
                 if painting {
                     // The whole run is one undo step.
                     params["drag"] = json!(key);
@@ -1239,7 +1246,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     };
                     let start = i64::from(origin).saturating_add(at.saturating_mul(step));
                     if start >= 0 {
-                        app.exec("note.add", json!({"channel": channel, "start": start, "key": pitch, "len": len, "porta": set.porta, "drag": key}));
+                        app.exec(
+                            "note.add",
+                            json!({"channel": channel, "start": start, "key": pitch, "len": len, "slide": set.slide, "porta": set.porta, "drag": key}),
+                        );
                     }
                 }
                 app.piano.drag = Some(Drag::Paint { origin, lo, hi });
@@ -1604,12 +1614,13 @@ mod tests {
     }
 
     #[test]
-    fn the_porta_switch_draws_portamento_notes_and_the_tools_menu_flips_them() {
+    fn the_slide_and_porta_switches_draw_their_notes_and_the_tools_menu_flips_them() {
         let mut h = harness();
-        let porta = |h: &Harness<'_, LoopcraftApp>| {
+        let kinds = |h: &Harness<'_, LoopcraftApp>| {
             let session = &h.state().session;
-            session.project.patterns[0].notes[&session.project.channels[0].id].iter().map(|n| n.porta).collect::<Vec<_>>()
+            session.project.patterns[0].notes[&session.project.channels[0].id].iter().map(|n| (n.slide, n.porta)).collect::<Vec<_>>()
         };
+        let porta = |h: &Harness<'_, LoopcraftApp>| kinds(h).iter().map(|k| k.1).collect::<Vec<_>>();
         click(&mut h, "piano.porta");
         assert!(h.state().session.view.piano.porta);
         click_cell(&mut h, 100.0, 60, Modifiers::NONE);
@@ -1629,6 +1640,17 @@ mod tests {
         click(&mut h, "piano.menu.porta");
         assert_eq!(porta(&h).first(), Some(&false));
         assert_eq!(h.state().session.history().0.last(), Some(&"Portamento notes"));
+        // Slide, next to Porta, draws slide notes; the two take over from each other.
+        h.state_mut().piano.selected.clear();
+        click(&mut h, "piano.porta");
+        click(&mut h, "piano.slide");
+        let set = &h.state().session.view.piano;
+        assert!(set.slide && !set.porta, "one kind of note at a time");
+        click_cell(&mut h, 700.0, 66, Modifiers::NONE);
+        assert_eq!(kinds(&h).last(), Some(&(true, false)));
+        click(&mut h, "piano.porta");
+        let set = &h.state().session.view.piano;
+        assert!(!set.slide && set.porta);
     }
 
     #[test]

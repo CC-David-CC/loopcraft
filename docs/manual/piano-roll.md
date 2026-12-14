@@ -13,7 +13,7 @@ channel's note miniature. It edits the selected channel in the selected pattern.
 | Control | What it does |
 |---|---|
 | Six tool buttons | Draw, paint, delete, mute, select, slice |
-| **Porta** | The notes the draw and paint tools lay down are portamento notes (see [Portamento notes](#portamento-notes)) |
+| **Slide**, **Porta** | The notes the draw and paint tools lay down are slide notes, or portamento notes (see [Portamento notes](#portamento-notes)). One at a time; with both off they lay down plain notes |
 | Channel box | The channel being edited. Pick another without leaving the piano roll |
 | Root and scale boxes | The scale tinted on the keys and rows. Click for the next, right-click for the one before |
 | **Snap** | Notes drawn and moved land on the tinted scale |
@@ -115,8 +115,11 @@ filter on, Triple Osc, Bass Line, SuperSaw, Wavetable); every other instrument i
 A portamento note starts at the pitch of the note its channel played before it and glides to its
 own pitch, on any channel, mono or not, whether that note still sounds or has ended. The glide
 takes the channel's **Porta ms** (see [Channel rack](channel-rack.md)); at 0 a portamento note plays
-as any other. The notes of a chord all glide in from the note before the chord. A slide note is
-another thing: it starts no sound and bends the notes already sounding.
+as any other. The notes of a chord all glide in from the note before the chord, and in an arpeggio
+only the steps of the flagged notes glide. Starting the song again, or moving the playhead, starts
+afresh: the first portamento note then has nothing to glide from. A slide note is another thing:
+it starts no sound and bends the notes already sounding. A slide that starts while a portamento
+note is still gliding takes over from where the glide has got to.
 
 Flag notes with **Porta** on the bar above the grid as you draw them, with **Tools ▸ Portamento on
 or off**, or in the note properties dialog. A portamento note carries a tab in the corner it starts

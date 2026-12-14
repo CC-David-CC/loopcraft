@@ -159,10 +159,10 @@ pub const CORE: &[Command] = &[
         "Add note",
         "",
         "",
-        "channel?, pattern?, start (ticks), key, len? (ticks), vel? (0–1), pan? (-1–1), cutoff? (-1–1), resonance? (-1–1), porta? (a portamento note)",
+        "channel?, pattern?, start (ticks), key, len? (ticks), vel? (0–1), pan? (-1–1), cutoff? (-1–1), resonance? (-1–1), slide? (a slide note), porta? (a portamento note)",
         note_add,
     ),
-    cmd("note.set", "Change note", "", "", "channel?, pattern?, index, start?, key?, len?, vel?, pan?, cutoff?, resonance?, porta?", note_set),
+    cmd("note.set", "Change note", "", "", "channel?, pattern?, index, start?, key?, len?, vel?, pan?, cutoff?, resonance?, slide?, porta?", note_set),
     cmd("note.remove", "Delete note", "", "", "channel?, pattern?, index", note_remove),
     cmd(
         "note.edit",
@@ -736,6 +736,9 @@ pub(crate) fn apply_note(p: &Value, n: &mut Note) {
     set_f32(p, "pan", &mut n.pan, -1.0, 1.0);
     set_f32(p, "cutoff", &mut n.cutoff, -1.0, 1.0);
     set_f32(p, "resonance", &mut n.resonance, -1.0, 1.0);
+    if let Some(on) = flag(p, "slide") {
+        n.slide = on;
+    }
     if let Some(on) = flag(p, "porta") {
         n.porta = on;
     }

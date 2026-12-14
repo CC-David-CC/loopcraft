@@ -905,6 +905,8 @@ pub struct State {
     pub root: u8,
     /// Whether the pattern's other channels show behind the grid.
     pub ghosts: bool,
+    /// The notes the draw and paint tools lay down are slide notes ([`Note::slide`]).
+    pub slide: bool,
     /// The notes the draw and paint tools lay down are portamento notes ([`Note::porta`]).
     pub porta: bool,
 }
@@ -923,6 +925,7 @@ impl Default for State {
             scale: String::new(),
             root: 0,
             ghosts: true,
+            slide: false,
             porta: false,
         }
     }
@@ -1126,6 +1129,9 @@ mod tests {
         assert!(stored(&s)[added].porta);
         run(&mut s, "note.set", json!({"index": added, "porta": false}));
         assert!(!stored(&s)[added].porta);
+        // The draw tool's other switch lays down slide notes the same way.
+        let slide = run(&mut s, "note.add", json!({"start": 240, "key": 64, "slide": true}))["index"].as_u64().unwrap_or(0) as usize;
+        assert!(stored(&s)[slide].slide && !stored(&s)[slide].porta);
         let chord = run(&mut s, "note.stamp", json!({"start": 288, "key": 60, "kind": "major", "porta": true}));
         let made: Vec<usize> = chord["indexes"].as_array().into_iter().flatten().filter_map(|i| i.as_u64()).map(|i| i as usize).collect();
         assert!(made.len() == 3 && made.iter().all(|i| stored(&s)[*i].porta));

@@ -76,12 +76,13 @@ fn the_arpeggiator_walks_the_chord_in_its_direction_at_its_rate() {
 
 #[test]
 fn each_arpeggiated_tone_keeps_its_own_notes_filter_through_octaves_and_echoes() {
-    let chord = [Tone { key: 60, cutoff: -0.5, resonance: 0.25 }, Tone { key: 64, cutoff: 0.5, resonance: -0.25 }];
+    let chord = [Tone { key: 60, cutoff: -0.5, resonance: 0.25, porta: false }, Tone { key: 64, cutoff: 0.5, resonance: -0.25, porta: true }];
     let set = [("arp", 1.0), ("arp_range", 2.0), ("echoes", 1.0)];
     let bar = Played { cutoff: -0.5, resonance: 0.25, ..note(60, 4.0 * f64::from(STEP)) };
-    let played: Vec<(u8, f32, f32)> = expanded_tones(&[channel(&set)], &bar, &chord).iter().map(|e| (e.key, e.cutoff, e.resonance)).collect();
-    let (low, high) = ((-0.5, 0.25), (0.5, -0.25));
-    let tone = |key: u8, (cutoff, resonance): (f32, f32)| [(key, cutoff, resonance); 2];
+    let played: Vec<(u8, f32, f32, bool)> = expanded_tones(&[channel(&set)], &bar, &chord).iter().map(|e| (e.key, e.cutoff, e.resonance, e.porta)).collect();
+    // And its own portamento flag: only the tones of the flagged note glide in, whatever the first note is.
+    let (low, high) = ((-0.5, 0.25, false), (0.5, -0.25, true));
+    let tone = |key: u8, (cutoff, resonance, porta): (f32, f32, bool)| [(key, cutoff, resonance, porta); 2];
     assert_eq!(played, [tone(60, low), tone(64, high), tone(72, low), tone(76, high)].concat());
     // A chord with filters sorted into order, one tone a key.
     let mut messy = vec![chord[1], chord[0], Tone::of(64)];
@@ -324,20 +325,97 @@ fn a_portamento_note_glides_in_from_the_note_before_it_over_the_porta_time() {
     assert!(near(hz(&apart, 0.52, 0.7), 69), "{}", hz(&apart, 0.52, 0.7));
 }
 
-#[test]
-fn what_a_channel_played_last_is_remembered_by_channel_and_by_chord() {
-    let mut struck = Vec::with_capacity(MAX_STRUCK);
-    assert!(strike(&mut struck, 7, 0, 57.0).is_nan(), "nothing before the first note");
-    assert_eq!(strike(&mut struck, 7, 100, 60.0), 57.0);
-    assert_eq!(strike(&mut struck, 7, 100, 64.0), 57.0, "a tone of the same chord");
-    assert_eq!(strike(&mut struck, 7, 200, 69.0), 64.0, "the last tone of the chord before");
-    assert!(strike(&mut struck, 8, 200, 40.0).is_nan(), "each channel its own");
-    // Past the room kept, the channel remembered longest is forgotten and nothing grows.
-    for id in 100..100 + MAX_STRUCK as u32 {
-        strike(&mut struck, id, 300, 50.0);
+/// `p` played live from the start for `secs`, in blocks of `frames`: the left channel.
+fn live(r: &mut Renderer, frames: usize, secs: f64) -> AudioBuffer {
+    let mut block = vec![0.0f32; frames * 2];
+    let mut heard = Vec::new();
+    while (heard.len() as f64) < secs * f64::from(SR) {
+        r.render(&mut block);
+        heard.extend(block.iter().step_by(2).copied());
     }
-    assert_eq!((struck.len(), struck.capacity()), (MAX_STRUCK, MAX_STRUCK));
-    assert!(strike(&mut struck, 7, 400, 50.0).is_nan());
+    AudioBuffer { sample_rate: SR, channels: vec![heard] }
+}
+
+#[test]
+fn a_portamento_note_glides_from_the_note_sounding_before_it_not_from_one_scheduled_before_it() {
+    // A3's echo, two octaves up, is scheduled with A3 and comes a second later: after A4 starts.
+    let set = [("porta", 250.0), ("echoes", 1.0), ("echo_time", 10.0), ("echo_pitch", 24.0)];
+    let out = render(&project(vec![(tone(&set), vec![at(0, 2, 57), Note { porta: true, ..at(4, 8, 69) }])]));
+    let rising = [hz(&out, 0.5, 0.6), hz(&out, 0.62, 0.72)];
+    assert!(225.0 < rising[0] && rising[0] < rising[1] && rising[1] < 435.0, "up from A3, not down from the echo: {rising:?}");
+    // Played from the other end of the keyboard, it starts all the way down there.
+    let wide = render(&project(vec![(tone(&[("porta", 250.0)]), vec![at(0, 2, 36), Note { porta: true, ..at(4, 8, 96) }])]));
+    let start = hz(&wide, 0.5, 0.54);
+    assert!(60.0 < start && start < 110.0, "from C2, not four octaves under C7: {start}");
+    assert!(near(hz(&wide, 0.9, 1.4), 96), "{}", hz(&wide, 0.9, 1.4));
+}
+
+#[test]
+fn starting_again_a_portamento_note_has_nothing_to_glide_from() {
+    // The flagged note is the first; the pass before ended on A3.
+    let p = project(vec![(tone(&[("porta", 250.0)]), vec![Note { porta: true, ..at(0, 4, 69) }, at(8, 4, 57)])]);
+    let mut r = Renderer::new(Arc::new(p), bank(), SR as f32);
+    r.play();
+    let first = live(&mut r, 1200, 1.9);
+    r.stop();
+    r.play();
+    let again = live(&mut r, 1200, 1.9);
+    assert!(near(hz(&first, 0.02, 0.2), 69) && near(hz(&first, 1.1, 1.4), 57), "{} {}", hz(&first, 0.02, 0.2), hz(&first, 1.1, 1.4));
+    assert!(near(hz(&again, 0.02, 0.2), 69), "as from fresh, not from A3: {}", hz(&again, 0.02, 0.2));
+}
+
+#[test]
+fn a_slide_takes_over_a_portamento_glide_where_it_has_got_to_in_any_size_of_block() {
+    // A4 glides in from A3 from 0.5 s to 0.75 s; a slide to C5 starts halfway, at 0.625 s.
+    let p = project(vec![(tone(&[("porta", 250.0)]), vec![at(0, 2, 57), Note { porta: true, ..at(4, 8, 69) }, Note { slide: true, ..at(5, 2, 72) }])]);
+    // In blocks of 1000 frames the two start in blocks of their own; in blocks of 6000, in one.
+    let heard = [1000, 6000].map(|frames| {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank(), SR as f32);
+        r.play();
+        live(&mut r, frames, 1.5)
+    });
+    for out in &heard {
+        let before = hz(out, 0.55, 0.62);
+        assert!(240.0 < before && before < 435.0, "gliding before the slide starts: {before}");
+        assert!(near(hz(out, 0.95, 1.2), 72), "and slid to C5: {}", hz(out, 0.95, 1.2));
+    }
+    let [small, large] = [&heard[0], &heard[1]].map(|out| hz(out, 0.55, 0.62));
+    assert!((small / large - 1.0).abs() < 0.01, "{small} {large}");
+}
+
+#[test]
+fn what_a_channel_played_is_remembered_in_the_order_it_sounds_by_channel_and_by_chord() {
+    let mut struck = Vec::with_capacity(2);
+    assert!(strike(&mut struck, 7, 0, 57.0, 0).is_nan(), "nothing before the first note");
+    // An echo scheduled ahead is not what a note before it glides from.
+    assert_eq!(strike(&mut struck, 7, 1000, 81.0, 0), 57.0);
+    assert_eq!(strike(&mut struck, 7, 100, 60.0, 0), 57.0);
+    assert_eq!(strike(&mut struck, 7, 100, 64.0, 0), 57.0, "a tone of the same chord");
+    assert_eq!(strike(&mut struck, 7, 200, 69.0, 200), 64.0, "the last tone of the chord before");
+    assert_eq!(strike(&mut struck, 7, 1500, 70.0, 1200), 81.0, "the echo, once it has started");
+    assert!(strike(&mut struck, 8, 200, 40.0, 1200).is_nan(), "each channel its own");
+    // Past the room made, the channel that played longest ago makes way, and nothing grows.
+    assert!(strike(&mut struck, 9, 1300, 50.0, 1200).is_nan());
+    assert_eq!((struck.len(), struck.capacity()), (2, 2));
+    assert_eq!(strike(&mut struck, 7, 1600, 50.0, 1600), 70.0, "the one that just played is kept");
+    assert!(strike(&mut struck, 8, 1700, 50.0, 1700).is_nan());
+    // However many notes are scheduled ahead, the last one started is kept, and the room stays.
+    for n in 0..40 {
+        strike(&mut struck, 8, 5000 + n, 30.0 + n as f32, 2000);
+    }
+    assert_eq!(strike(&mut struck, 8, 1800, 0.0, 1800), 50.0);
+}
+
+#[test]
+fn the_pitch_memory_has_room_for_the_rack_made_when_the_project_is_staged() {
+    let p = |channels: usize| project((0..channels).map(|_| (tone(&[]), vec![])).collect());
+    let mut r = Renderer::new(Arc::new(p(3)), bank(), SR as f32);
+    assert_eq!(r.struck.capacity(), 4);
+    r.note_on(0, 57, 1.0);
+    drop(r.install(r.basis().stage(Arc::new(p(300)))));
+    assert_eq!((r.struck.capacity(), r.struck.len()), (512, 1), "grown, and what was remembered moved over");
+    drop(r.install(r.basis().stage(Arc::new(p(2)))));
+    assert_eq!(r.struck.capacity(), 512, "never shrunk under the renderer");
 }
 
 #[test]

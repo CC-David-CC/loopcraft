@@ -19,6 +19,9 @@ use crate::{SampleBank, cutoff_hz, key_ratio};
 
 /// The furthest a glide bends a voice from its own key, in semitones.
 const MAX_BEND: f32 = 48.0;
+/// The furthest a portamento note starts from its own key ([`Voice::start_from`]): from one end
+/// of the keyboard to the other, with the fine pitch of both notes. Its pitch stays on the keyboard.
+const MAX_GLIDE_IN: f32 = 130.0;
 /// How long the step at a loop seam takes to fade out, in seconds.
 const SEAM_SECS: f32 = 0.005;
 /// The most regions of a SoundFont preset one note sounds (a stereo pair, twice over).
@@ -563,6 +566,9 @@ pub(crate) struct Voice {
     ratio: f32,
     /// The glide under way: frames until it starts, where it ends and semitones per frame (0 = none).
     glide: (usize, f32, f32),
+    /// A slide waiting for its frame while a glide is under way ([`Voice::slide`]): frames until
+    /// it starts, where it ends and the frames it takes.
+    then: Option<(usize, f32, f64)>,
     /// A hat of the Drum Machine: an open one (`true`), which a closed one (`false`) cuts off.
     hat: Option<bool>,
     /// The choke group of a pad of the Drum Pads (0 = none): a hit cuts off the others of its group.
@@ -804,6 +810,7 @@ impl Voice {
             bend: 0.0,
             ratio: 1.0,
             glide: (0, 0.0, 0.0),
+            then: None,
             hat,
             group,
             sample_rate: sr,
@@ -1053,6 +1060,25 @@ impl Voice {
     pub fn glide(&mut self, at: usize, semis: f32, frames: f64) {
         let to = semis.clamp(-MAX_BEND, MAX_BEND);
         self.glide = (at.saturating_sub(self.delay), to, (to - self.bend) / frames.max(1.0) as f32);
+        self.then = None;
+    }
+
+    /// Starts a portamento note `semis` semitones from its own key, as far as the whole keyboard
+    /// lies from it ([`MAX_GLIDE_IN`]), for a [`Voice::glide`] to its own pitch.
+    pub fn start_from(&mut self, semis: f32) {
+        self.bend = if semis.is_finite() { semis.clamp(-MAX_GLIDE_IN, MAX_GLIDE_IN) } else { 0.0 };
+        self.ratio = key_ratio(self.bend);
+    }
+
+    /// A slide note's glide to `semis` from block frame `at` over `frames`: as [`Voice::glide`],
+    /// except that a glide still under way then (a portamento note's) runs on until it starts.
+    pub fn slide(&mut self, at: usize, semis: f32, frames: f64) {
+        let ((wait, _, step), start) = (self.glide, at.saturating_sub(self.delay));
+        if step != 0.0 && start > wait {
+            self.then = Some((start, semis.clamp(-MAX_BEND, MAX_BEND), frames));
+        } else {
+            self.glide(at, semis, frames);
+        }
     }
 
     /// The next frame at the project's own pitch.
@@ -1064,6 +1090,15 @@ impl Voice {
     /// The next frame, every note `master` times as fast as its own pitch (the master pitch as
     /// a speed; an audio clip's voice ignores it). At 1 every frame is what it was without one.
     pub fn next_at(&mut self, master: f32) -> Option<(f32, f32)> {
+        // A slide waiting for its frame takes over from the glide under way there, from where that has got to.
+        match &mut self.then {
+            Some((0, to, frames)) => {
+                self.glide = (0, *to, (*to - self.bend) / frames.max(1.0) as f32);
+                self.then = None;
+            }
+            Some((wait, ..)) => *wait -= 1,
+            None => {}
+        }
         let (wait, to, step) = &mut self.glide;
         if *wait > 0 {
             *wait -= 1;
@@ -1073,7 +1108,9 @@ impl Voice {
             if arrived {
                 *step = 0.0;
             }
-            self.tune(bend);
+            // (Between where it was, which [`Voice::start_from`] may have put past [`MAX_BEND`], and where it goes.)
+            self.bend = bend;
+            self.ratio = key_ratio(bend);
         }
         if self.choke <= 0.0 {
             self.release(true);
@@ -1267,7 +1304,7 @@ impl Source {
                 filter.0.process(x, filter.1, filter.2).0
             }
             Source::Pluck { line, idx, feedback, damp, rate, last, phase, out } => {
-                // The string takes `bend` steps a frame (at most 2^(MAX_BEND/12) times the master pitch); the output is
+                // The string takes `bend` steps a frame (at most 2^(MAX_BEND/12) times the master pitch, or the top of the keyboard's for a portamento note's start); the output is
                 // read between its last two.
                 let n = line.len();
                 *phase += bend * *rate;
