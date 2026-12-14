@@ -25,7 +25,7 @@ use crate::fx::{FxChain, kinds};
 use crate::more::Envelope;
 use crate::pdc::{Pdc, Plan};
 use crate::perform::Lane;
-use crate::{Impulses, LeadIn, Load, Renderer, SampleBank, Struck, automation_at, sane_rate};
+use crate::{Hosts, Impulses, LeadIn, Load, Renderer, SampleBank, Struck, TempoMap, automation_at, hosted, sane_rate};
 
 /// The frames per block the scratch is made for at least: what the offline renders and most
 /// devices ask for. A device that asks for more has it grow once (and counted).
@@ -232,9 +232,13 @@ impl Live {
 /// ([`Renderer::basis`]), used after it is let go.
 pub struct Basis {
     project: Arc<Project>,
+    /// The project's tempo map: kept by a change that leaves the tempo as it was ([`TempoMap::fits`]).
+    tempos: Arc<TempoMap>,
     impulses: Arc<Impulses>,
     /// The files the impulse responses are made from.
     bank: Arc<SampleBank>,
+    /// The installed plugins, loaded again by a change of rate ([`Basis::retune`]).
+    hosts: Arc<Hosts>,
     rate: f32,
     /// How many inserts the renderer has scratch and effect chains for, the frames per block its
     /// scratch holds, and the spans, slides and channels it has room for.
@@ -247,8 +251,8 @@ pub struct Basis {
 
 /// A change made ready for [`Renderer::install`], and afterwards what it replaced.
 pub struct Staged {
-    /// The project, its copy for automation and its bar map.
-    project: Option<(Arc<Project>, Option<Live>, Bars)>,
+    /// The project, its copy for automation, its bar map and its tempo map.
+    project: Option<(Arc<Project>, Option<Live>, Bars, Arc<TempoMap>)>,
     /// Per insert: its new effect chain, or one not built where the renderer keeps its own.
     fx: Vec<FxChain>,
     /// The delays that make up for the effects that look ahead, when they are not the ones before.
@@ -256,6 +260,11 @@ pub struct Staged {
     scratch: Option<Scratch>,
     /// The sample rate and the impulse responses made for it.
     rate: Option<(f32, Arc<Impulses>)>,
+    /// The copies of the installed plugins to play from now on, when they are others: loaded for
+    /// the project staged, or at the rate. Taken over, they are named the live ones
+    /// ([`hosted::set_live`]), and `live` then holds those named before.
+    hosts: Option<Arc<Hosts>>,
+    live: Option<Arc<Hosts>>,
     /// The performance lanes, one per playlist track of the project.
     lanes: Option<Vec<Lane>>,
     /// Whether the project has an Envelope Controller, and the ids of its channels in order: the
@@ -268,6 +277,18 @@ pub struct Staged {
     /// Room to remember the pitches of every channel of the rack, when it has more than there was
     /// room for ([`crate::Struck`]); what is remembered moves into it.
     struck: Option<Vec<Struck>>,
+    /// What it was made from ([`Renderer::current`]).
+    origin: Origin,
+}
+
+/// What of the renderer a [`Staged`] was made from: the project, the installed plugins' copies
+/// (whose delays its delays are planned with) and the rate, and for a change of rate the impulse
+/// responses and sample bank it made the new ones from.
+struct Origin {
+    project: Arc<Project>,
+    hosts: Arc<Hosts>,
+    rate: f32,
+    responses: Option<(Arc<Impulses>, Arc<SampleBank>)>,
 }
 
 /// An Envelope Controller's mixer track and slot in the project staged, and in the one before
@@ -298,7 +319,18 @@ impl Basis {
     /// ones before, the scratch if it needs other sizes, the copy automation writes to. This
     /// allocates and takes its time, so call it while not holding the renderer.
     pub fn stage(&self, project: Arc<Project>) -> Staged {
-        let (fx, pdc, scratch) = self.fit(&project, self.rate);
+        self.stage_with(project, None)
+    }
+
+    /// [`Basis::stage`], with the copies of its installed plugins `hosts` loaded for it
+    /// ([`Hosts::build`]): its delays are planned with what they report, and they are taken over
+    /// with it.
+    pub fn stage_hosted(&self, project: Arc<Project>, hosts: Arc<Hosts>) -> Staged {
+        self.stage_with(project, Some(hosts))
+    }
+
+    fn stage_with(&self, project: Arc<Project>, hosts: Option<Arc<Hosts>>) -> Staged {
+        let (fx, pdc, scratch) = self.fit(&project, self.rate, hosts.as_deref().unwrap_or(&self.hosts));
         let lanes = Some(vec![Lane::default(); project.tracks.len()]);
         let enveloping = project.mixer.iter().flat_map(|insert| &insert.effects).any(|slot| slot.plugin.kind == PluginKind::EnvelopeController);
         let mut ids: Vec<u32> = project.channels.iter().map(|ch| ch.id).collect();
@@ -308,22 +340,34 @@ impl Basis {
         // Rounded up as the scratch is, and kept to what no project a person makes goes past.
         let channels = project.channels.len().clamp(1, MAX_READY).next_power_of_two();
         let struck = (channels > self.struck).then(|| Vec::with_capacity(channels));
-        let project = Some((project.clone(), Live::of(&project), project.bars()));
-        Staged { fx, pdc, scratch, rate: None, lanes, rack, envelopes, project, struck }
+        // The tempo map is made again only when the tempo or what automates it changed.
+        let tempos = if TempoMap::fits(&self.project, &project) { self.tempos.clone() } else { Arc::new(TempoMap::of(&project)) };
+        let project = Some((project.clone(), Live::of(&project), project.bars(), tempos));
+        Staged { fx, pdc, scratch, rate: None, hosts, live: None, lanes, rack, envelopes, project, struck, origin: self.origin(None) }
     }
 
-    /// Makes the renderer ready for an output at `rate`: every effect chain and the impulse
-    /// responses again if the rate is another. As slow as [`Basis::stage`], and more so.
+    fn origin(&self, responses: Option<(Arc<Impulses>, Arc<SampleBank>)>) -> Origin {
+        Origin { project: self.project.clone(), hosts: self.hosts.clone(), rate: self.rate, responses }
+    }
+
+    /// Makes the renderer ready for an output at `rate`: every effect chain, the impulse
+    /// responses and the installed plugins again if the rate is another. As slow as [`Basis::stage`], and more so.
     pub fn retune(&self, rate: f32) -> Staged {
         let rate = sane_rate(rate);
-        let (fx, pdc, scratch) = self.fit(&self.project, rate);
+        // The installed plugins are loaded again at the new rate, in the state they have now, to
+        // play from the first block at it; first, so the delays are planned with what they report.
+        let hosts = (self.hosts.rate() != rate).then(|| Arc::new(Hosts::build(&self.project, rate, &self.hosts)));
+        let (fx, pdc, scratch) = self.fit(&self.project, rate, hosts.as_deref().unwrap_or(&self.hosts));
         let impulses =
             if self.impulses.rate() == rate { self.impulses.clone() } else { Arc::new(Impulses::build(&self.project, &self.bank, rate, &self.impulses)) };
         let envelopes = self.moved(&self.project);
-        Staged { fx, pdc, scratch, rate: Some((rate, impulses)), project: None, lanes: None, rack: None, envelopes, struck: None }
+        let origin = self.origin(Some((self.impulses.clone(), self.bank.clone())));
+        Staged { fx, pdc, scratch, rate: Some((rate, impulses)), hosts, live: None, project: None, lanes: None, rack: None, envelopes, struck: None, origin }
     }
 
-    fn fit(&self, project: &Project, rate: f32) -> (Vec<FxChain>, Option<Pdc>, Option<Scratch>) {
+    /// The effect chains, delays and scratch `project` plays with at `rate`, its installed
+    /// plugins the copies `hosts`.
+    fn fit(&self, project: &Project, rate: f32, hosts: &Hosts) -> (Vec<FxChain>, Option<Pdc>, Option<Scratch>) {
         let inserts = project.mixer.len().max(1);
         fn effects(project: &Project, insert: usize) -> &[EffectSlot] {
             project.mixer.get(insert).map_or(&[], |insert| &insert.effects)
@@ -339,8 +383,8 @@ impl Basis {
         let grown = inserts != self.inserts || bounds.0 > self.bounds.0 || bounds.1 > self.bounds.1 || bounds.2 > self.bounds.2;
         // The delays keep what they hold while they are the same ones: a change of any effect's
         // delay, of the routing between delayed tracks or of the rate makes them anew, empty.
-        let plan = Plan::of(project, rate);
-        let delays = (self.inserts == 0 || rate != self.rate || plan != Plan::of(&self.project, self.rate)).then(|| Pdc::new(&plan));
+        let plan = Plan::of(project, rate, hosts);
+        let delays = (self.inserts == 0 || rate != self.rate || plan != Plan::of(&self.project, self.rate, &self.hosts)).then(|| Pdc::new(&plan));
         ((0..inserts).map(chain).collect(), delays, grown.then(|| Scratch::new(inserts, self.block, bounds)))
     }
 }
@@ -373,8 +417,10 @@ impl Renderer {
     pub fn basis(&self) -> Basis {
         Basis {
             project: self.project.clone(),
+            tempos: self.tempos.clone(),
             impulses: self.impulses.clone(),
             bank: self.bank.clone(),
+            hosts: self.hosts.clone(),
             rate: self.sample_rate,
             inserts: self.mix.bufs.len(),
             block: self.mix.bufs.first().map_or(0, |sides| sides[0].capacity()).max(MIN_BLOCK),
@@ -383,12 +429,27 @@ impl Renderer {
         }
     }
 
+    /// Whether `staged` was made from what the renderer has now. Something else that swapped in
+    /// meanwhile (another project, plugin copies that report other delays, another rate) makes
+    /// it the wrong change to install: a caller that let go of the renderer to stage stages again
+    /// ([`Renderer::basis`]) when this says no, as it holds the renderer to install.
+    pub fn current(&self, staged: &Staged) -> bool {
+        let Origin { project, hosts, rate, responses } = &staged.origin;
+        let made = responses.as_ref().is_none_or(|(impulses, bank)| Arc::ptr_eq(impulses, &self.impulses) && Arc::ptr_eq(bank, &self.bank));
+        Arc::ptr_eq(project, &self.project) && Arc::ptr_eq(hosts, &self.hosts) && rate.to_bits() == self.sample_rate.to_bits() && made
+    }
+
     /// Swaps `staged` in and answers with what it replaced, for the caller to drop after it has
     /// let go of the renderer. Nothing is allocated or freed here. Setting the sample rate ends
     /// the sounding notes: their pitch is bound to the old one.
     #[must_use = "drop what was replaced after letting go of the renderer"]
     pub fn install(&mut self, mut staged: Staged) -> Staged {
         if let Some((rate, impulses)) = &mut staged.rate {
+            // The frames a hosted plugin is told go on from the same time, counted at a new rate;
+            // at the same one (the device opened again) they go on as they were.
+            if self.sample_rate.to_bits() != rate.to_bits() {
+                self.clock_frames = (self.secs * f64::from(*rate)).round() as i64;
+            }
             self.sample_rate = *rate;
             std::mem::swap(&mut self.impulses, impulses);
             self.retain_voices(|_| false);
@@ -407,7 +468,7 @@ impl Renderer {
                 envelopes.push(envelope);
             }
         }
-        if let Some((project, live, bars)) = &mut staged.project {
+        if let Some((project, live, bars, tempos)) = &mut staged.project {
             // The same project again (a command that changed nothing) keeps the copy as the last
             // block left it; another takes over what drove its controllers there.
             if !Arc::ptr_eq(&self.project, project) || self.live.is_none() {
@@ -418,6 +479,7 @@ impl Renderer {
             }
             std::mem::swap(&mut self.project, project);
             std::mem::swap(&mut self.bars, bars);
+            std::mem::swap(&mut self.tempos, tempos);
             // A rack edit moves channels: each voice follows its own, and one whose channel is gone ends.
             let (channels, spare) = (&self.project.channels, &mut self.spare);
             self.voices.retain_mut(|v| match channels.iter().position(|ch| ch.id == v.channel_id) {
@@ -430,6 +492,13 @@ impl Renderer {
                     false
                 }
             });
+        }
+        // The plugins' new copies, with the project (and rate) they were loaded for: the ones
+        // played from now on, and the live ones.
+        if let Some(hosts) = &mut staged.hosts {
+            std::mem::swap(&mut self.hosts, hosts);
+            self.rehost(hosts);
+            staged.live = hosted::set_live(&self.hosts);
         }
         // The notes the Envelope Controllers hear are kept only while there is one, and those of
         // a channel that is gone are heard no more.

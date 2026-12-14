@@ -476,20 +476,30 @@ impl Session {
         let lead_in = self.lead_in();
         let performing = (self.perform.on, f64::from(self.perform.home));
         let monitor = self.monitor_input.then(|| prefs::with(|p| p.monitor_track as usize));
-        let (basis, pos) = self.with_renderer(|r| (r.basis(), r.pos_ticks()));
-        // shortcut: the loop marker ahead is looked for here, after a command; a song left to wrap
-        // round by itself past its last loop marker passes the first until the next command.
-        // Follow the playhead from the host's frame if that shows.
-        let (loop_range, staged) = (self.looped(pos), basis.stage(project.clone()));
-        let (stretched, impulses, (hosts, rate), _replaced) = self.with_renderer(|r| {
-            r.metronome = metronome;
-            r.set_monitor(monitor);
-            r.lead_in = lead_in;
-            r.set_loop(loop_range);
-            r.mode = mode;
-            r.perform(performing.0, performing.1);
-            (r.stretched(), r.impulses(), (r.hosts(), r.sample_rate()), (r.install(staged), r.set_bank(bank.clone())))
-        });
+        // Staged again while what it was staged from was swapped out meanwhile (plugins the worker
+        // finished loading, which plan other delays; a device that opened at another rate).
+        let (stretched, impulses, (hosts, rate), _replaced) = loop {
+            let (basis, pos) = self.with_renderer(|r| (r.basis(), r.pos_ticks()));
+            // shortcut: the loop marker ahead is looked for here, after a command; a song left to wrap
+            // round by itself past its last loop marker passes the first until the next command.
+            // Follow the playhead from the host's frame if that shows.
+            let (loop_range, mut staged) = (self.looped(pos), Some(basis.stage(project.clone())));
+            let installed = self.with_renderer(|r| {
+                let staged = staged.take_if(|staged| r.current(staged))?;
+                r.metronome = metronome;
+                r.set_monitor(monitor);
+                r.lead_in = lead_in;
+                r.set_loop(loop_range);
+                r.mode = mode;
+                r.perform(performing.0, performing.1);
+                Some((r.stretched(), r.impulses(), (r.hosts(), r.sample_rate()), (r.install(staged), r.set_bank(bank.clone()))))
+            });
+            if let Some(installed) = installed {
+                break installed;
+            }
+            // (The stale staging goes here, off the renderer's lock.)
+            drop(staged);
+        };
         if !stretched.fits(&project, &bank) || !impulses.fits(&project, &bank) || !hosts.fits(&project, rate) {
             stretch::restretch(&self.restretch, &self.renderer, project, bank);
         }
@@ -523,7 +533,9 @@ impl Session {
                 if font {
                     loopcraft_audiofile::parse_sf2(&bytes).map(|parsed| self.add_soundfont(path, parsed))
                 } else {
-                    loopcraft_audiofile::decode(bytes, ext.as_deref()).map(|buf| self.add_sample(path, buf))
+                    // The markers a WAV file holds are where a Slicer in Markers mode cuts it.
+                    let markers = loopcraft_audiofile::wav_markers(&bytes);
+                    loopcraft_audiofile::decode(bytes, ext.as_deref()).map(|buf| self.add_marked_sample(path, buf, markers))
                 }
                 .map_err(|e| e.to_string())
             });
@@ -558,9 +570,22 @@ impl Session {
 
     /// Registers decoded audio under `name` (the web app and tests have no file system).
     pub fn add_sample(&mut self, name: &str, buf: AudioBuffer) {
+        self.add_marked_sample(name, buf, Vec::new());
+    }
+
+    /// [`Session::add_sample`] with the frames marked in the audio (a WAV file's cue points),
+    /// where a Slicer in Markers mode cuts it.
+    pub fn add_marked_sample(&mut self, name: &str, buf: AudioBuffer, mut markers: Vec<usize>) {
         let bank = Arc::make_mut(&mut self.bank);
         // The Slicer cuts at the transients: they are found here, once, not while notes play.
         bank.onsets.insert(name.to_string(), loopcraft_dsp::onsets(&buf).into());
+        markers.sort_unstable();
+        markers.dedup();
+        if markers.is_empty() {
+            bank.markers.remove(name);
+        } else {
+            bank.markers.insert(name.to_string(), markers.into());
+        }
         bank.insert(name.to_string(), Arc::new(buf));
     }
 
