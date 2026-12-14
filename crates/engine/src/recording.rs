@@ -495,17 +495,17 @@ impl Session {
     /// Writes `audio` as a new 24-bit WAV in the recordings folder and returns its path. The file
     /// is the first of `name(1)`, `name(2)`… that is not there yet: never over an earlier one.
     pub(crate) fn keep_wav(&self, audio: &AudioBuffer, name: impl Fn(u32) -> String) -> Result<String> {
-        self.keep_marked_wav(audio, &[], name)
+        self.keep_marked_wav(audio, &[], WavFormat::Pcm24, name)
     }
 
-    /// [`Session::keep_wav`], with a cue point at each of `markers` (frames) in the file.
-    pub(crate) fn keep_marked_wav(&self, audio: &AudioBuffer, markers: &[usize], name: impl Fn(u32) -> String) -> Result<String> {
+    /// [`Session::keep_wav`] in `format`, with a cue point at each of `markers` (frames) in the file.
+    pub(crate) fn keep_marked_wav(&self, audio: &AudioBuffer, markers: &[usize], format: WavFormat, name: impl Fn(u32) -> String) -> Result<String> {
         let dir = self.recordings_dir()?;
         let io = |at: &Path, e: std::io::Error| Error::Io(format!("{}: {e}", at.display()));
         std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
         let file = Self::free_file(&dir, name)?;
         let path = file.to_str().ok_or_else(|| Error::Io(format!("{}: the path is not valid Unicode", file.display())))?.to_string();
-        if let Err(e) = std::fs::write(&file, mark_wav(encode_wav(audio, WavFormat::Pcm24), markers)) {
+        if let Err(e) = std::fs::write(&file, mark_wav(encode_wav(audio, format), markers)) {
             // A full disk leaves no half-written file behind.
             let _ = std::fs::remove_file(&file);
             return Err(io(&file, e));

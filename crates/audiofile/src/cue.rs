@@ -22,10 +22,12 @@ fn chunks(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
         let id = bytes.get(at..at + 4)?;
         let size = usize::try_from(u32::from_le_bytes(bytes.get(at + 4..at + 8)?.try_into().ok()?)).ok()?;
         let start = at + 8;
-        let end = start.checked_add(size)?;
-        let body = bytes.get(start..end.min(bytes.len()))?;
+        // The body as far as the file goes (bounded before it is added, so a declared size near
+        // the top of a 32-bit address space cannot overflow); a chunk that runs past the end is the last.
+        let left = bytes.len().saturating_sub(start);
+        let body = bytes.get(start..start + size.min(left))?;
         // A chunk of an odd size is followed by a pad byte.
-        at = end.saturating_add(size & 1);
+        at = if size < left { start + size + (size & 1) } else { bytes.len() };
         Some((id, body))
     })
 }
@@ -157,6 +159,9 @@ mod tests {
     fn nothing_is_written_into_what_is_not_a_wav_file_or_for_no_frames() {
         assert_eq!(mark_wav(wav(), &[]), wav());
         assert_eq!(mark_wav(b"not a wav".to_vec(), &[1, 2]), b"not a wav");
-        assert_eq!(wav_markers(&mark_wav(wav(), &[usize::MAX, 5])), [5], "a frame past 32 bits is left out");
+        // (A frame past 32 bits is one only where an index is wider.)
+        if let Ok(far) = usize::try_from(1u64 << 32) {
+            assert_eq!(wav_markers(&mark_wav(wav(), &[far, 5])), [5], "a frame past 32 bits is left out");
+        }
     }
 }

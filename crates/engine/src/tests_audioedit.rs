@@ -322,6 +322,26 @@ fn markers_make_a_slicer_on_a_file_that_keeps_them() {
 }
 
 #[test]
+fn a_slicer_from_markers_keeps_peaks_over_full_scale_and_joins_the_group_shown() {
+    let (mut s, dir, i) = session("slicer-float");
+    // A float file's peaks over full scale, as the bank has them.
+    let loud: Vec<f32> = (0..8000).map(|n| (n as f32 * 0.05).sin() * 1.5).collect();
+    s.add_sample("vocal.wav", AudioBuffer { sample_rate: 8000, channels: vec![loud.clone()] });
+    // The rack shows one group: the new channel is filed under it, so it shows as it is selected.
+    std::sync::Arc::make_mut(&mut s.project).channels[i].group = "Vox".into();
+    s.view.rack.filter = Some("Vox".into());
+    run(&mut s, "audio.marker", json!({"at": 4000}));
+    let made = run(&mut s, "audio.markersToSlicer", json!({}));
+    assert_eq!(s.project.channels[made["channel"].as_u64().unwrap() as usize].group, "Vox");
+    // Read back from the file: the same samples, peaks and all, and the cue.
+    let bytes = std::fs::read(made["path"].as_str().unwrap()).unwrap();
+    assert_eq!(loopcraft_audiofile::wav_markers(&bytes), [4000]);
+    let back = loopcraft_audiofile::decode(bytes, Some("wav")).unwrap();
+    assert!(back.channels == [loud] && back.channels[0].iter().any(|x| *x > 1.4));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn no_more_markers_go_to_a_slicer_than_it_has_keys_for() {
     let (mut s, dir, _) = session("slicer-keys");
     let keys = loopcraft_audio::SLICE_KEYS;

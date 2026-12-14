@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use loopcraft_audio::{CLIP_GAIN_DB, FxRender};
+use loopcraft_audiofile::WavFormat;
 use loopcraft_dsp::edit::{self, CURVES, Curve, Edit, MAX_REPAIR, RATES};
 use loopcraft_dsp::{AudioBuffer, Quality};
 use loopcraft_project::{
@@ -978,12 +979,15 @@ fn markers_to_slicer(s: &mut Session, _: &Value) -> Result<Value> {
     }
     let stem = edit_stem(file_at(s, i, editor.pad).unwrap_or("")).to_string();
     crate::commands::room_in_rack(s, 1)?;
-    let path = s.keep_marked_wav(&audio, &markers, |n| format!("{stem} slices {n}.wav"))?;
+    // Float, so what is over full scale in the sample (a float file's peaks) is kept as it is heard.
+    let path = s.keep_marked_wav(&audio, &markers, WavFormat::Float32, |n| format!("{stem} slices {n}.wav"))?;
     s.add_marked_sample(&path, audio, markers);
     let mut plugin = Plugin { sample: path.clone(), ..Plugin::new(PluginKind::Slicer) };
     plugin.set(slicer::MODE, 2.0);
     let slices = s.slice_frames(&plugin).len();
-    let channel = s.edit().add_channel(Channel { name: format!("{stem} slices"), plugin, ..Channel::default() }).ok_or_else(crate::commands::rack_full)?;
+    let group = crate::commands::shown_group(s);
+    let channel =
+        s.edit().add_channel(Channel { name: format!("{stem} slices"), plugin, group, ..Channel::default() }).ok_or_else(crate::commands::rack_full)?;
     s.channel = channel;
     Ok(json!({"channel": channel, "slices": slices, "path": path}))
 }
