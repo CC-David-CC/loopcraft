@@ -350,6 +350,20 @@ fn resized(held: &[(usize, Note)], index: usize, end: u32, shortest: u32) -> (i6
     (delta, held.iter().map(|(j, n)| (*j, fit(i64::from(n.len) + delta))).collect())
 }
 
+/// Commits the resize that makes note `index` of the notes `held` (by index, in `channel`) end
+/// at the tick `end`, on a grid `step` ticks wide: one command for them all, `shortest` stopping
+/// each note at a grid cell. The length given to it is the one new notes get.
+fn commit_resize(app: &mut LoopcraftApp, channel: usize, held: &[(usize, Note)], index: usize, end: u32, step: u32) {
+    let (dlen, lengths) = resized(held, index, end, step);
+    if let Some((_, len)) = lengths.iter().find(|(j, _)| *j == index) {
+        app.piano.note_len = *len;
+    }
+    if held.iter().zip(&lengths).any(|((_, n), (_, len))| n.len != *len) {
+        let indexes: Vec<usize> = held.iter().map(|(j, _)| *j).collect();
+        app.exec("note.edit", json!({"channel": channel, "indexes": indexes, "dlen": dlen, "shortest": step}));
+    }
+}
+
 /// A note that is not there yet (a stamp under the pointer, a resize being dragged): see-through.
 fn preview(g: &egui::Painter, r: Rect, color: Color32) {
     g.rect_filled(r, 3.0, color.gamma_multiply(0.25));
@@ -1296,10 +1310,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             }
             Some(pos) => {
                 let moved = nearest_on(pos.x, step) != nearest_on(press_origin.x, step);
-                let (dlen, lengths) = if moved {
-                    resized(&app.piano.resizing, index, nearest_on(pos.x, step), step)
+                let lengths = if moved {
+                    resized(&app.piano.resizing, index, nearest_on(pos.x, step), step).1
                 } else {
-                    (0, app.piano.resizing.iter().map(|(j, n)| (*j, n.len)).collect())
+                    app.piano.resizing.iter().map(|(j, n)| (*j, n.len)).collect()
                 };
                 for ((j, n), (_, len)) in app.piano.resizing.iter().zip(&lengths) {
                     preview(&g, note_rect(&Note { len: *len, ..n.clone() }), color);
@@ -1309,14 +1323,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     }
                 }
                 if moved && release.is_some() {
-                    // One command for the whole selection: `shortest` stops each note at a grid cell.
-                    if let Some((_, len)) = lengths.iter().find(|(j, _)| *j == index) {
-                        app.piano.note_len = *len;
-                    }
-                    if app.piano.resizing.iter().zip(&lengths).any(|((_, n), (_, len))| n.len != *len) {
-                        let indexes: Vec<usize> = app.piano.resizing.iter().map(|(j, _)| *j).collect();
-                        app.exec("note.edit", json!({"channel": channel, "indexes": indexes, "dlen": dlen, "shortest": step}));
-                    }
+                    let held = app.piano.resizing.clone();
+                    commit_resize(app, channel, &held, index, nearest_on(pos.x, step), step);
                 }
                 // Let go, it is over, even should a new press have come in the same frame.
                 if release.is_some() {
@@ -1338,11 +1346,24 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         (app.piano.edge_press, app.piano.resize_dropped) = (None, false);
     }
     // The press that came after a gesture finished in this frame, on the notes as that left them.
-    if let Some((at, modifiers)) = deferred.filter(|_| down) {
+    // Let go in this frame too, it is done with here: a resize when its release crossed a grid
+    // line, a click on its note otherwise. Still held, it waits for the frames to come.
+    if let Some((at, modifiers)) = deferred {
         let session = &app.session;
         let live = session.project.patterns.get(pattern).and_then(|p| p.notes.get(&ch.id)).filter(|_| (session.channel, session.pattern) == (channel, pattern));
         let press = live.and_then(|list| edge_press_at(at, modifiers, list, &app.piano));
-        (app.piano.edge_press, app.piano.resize_dropped) = (press, false);
+        app.piano.resize_dropped = false;
+        match (press, after) {
+            (Some(press), Some((to, up))) => {
+                let step = snap_with(up.alt);
+                let held: Vec<(usize, Note)> = press.group.iter().filter_map(|&j| Some((j, press.notes.1.get(j)?.clone()))).collect();
+                app.piano.selected = press.selected;
+                if nearest_on(to.x, step) != nearest_on(press.at.x, step) {
+                    commit_resize(app, channel, &held, press.index, nearest_on(to.x, step), step);
+                }
+            }
+            (press, _) => app.piano.edge_press = press.filter(|_| down),
+        }
     }
     if !matches!(app.piano.drag, Some(Drag::Resize { .. })) {
         app.piano.resizing.clear();
@@ -2006,6 +2027,26 @@ mod tests {
         let to = cell(&h, 384.0, 64);
         drag_rest(&mut h, &[to]);
         assert_eq!(notes(&h), [(0, 144, 60), (192, 192, 64)], "the second resize is not let go for the first one's change");
+    }
+
+    #[test]
+    fn a_resize_let_go_and_a_whole_second_resize_in_one_frame_both_land() {
+        let mut h = harness();
+        h.state_mut().exec("note.add", json!({"start": 0, "key": 60, "len": 96}));
+        h.state_mut().exec("note.add", json!({"start": 192, "key": 64, "len": 96}));
+        h.run_steps(2);
+        let path = [cell(&h, 93.0, 60), cell(&h, 144.0, 60)];
+        hold_through(&mut h, &path, Modifiers::NONE);
+        assert!(matches!(h.state().piano.drag, Some(Drag::Resize { .. })), "the first resize is under way");
+        // Its release, then the second note's edge pressed, dragged out and let go, all in one frame.
+        let (b, b_to) = (cell(&h, 285.0, 64), cell(&h, 384.0, 64));
+        let none = Modifiers::NONE;
+        let second = [egui::Event::PointerMoved(b), button(b, true, none), egui::Event::PointerMoved(b_to), button(b_to, false, none)];
+        h.input_mut().events.push(button(path[1], false, none));
+        h.input_mut().events.extend(second);
+        h.run_steps(3);
+        assert_eq!(notes(&h), [(0, 144, 60), (192, 192, 64)], "both resizes land");
+        assert!(h.state().piano.drag.is_none() && h.state().piano.edge_press.is_none());
     }
 
     #[test]
