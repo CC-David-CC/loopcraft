@@ -241,6 +241,14 @@ you change it.
 
 ![The Tuner window reading D3, in tune](images/effect-tuner.png)
 
+## Installed effects
+
+CLAP and VST3 effects installed on your computer load into mixer slots like the built-in ones. Each
+is told the song's tempo, time signature and position and whether it is playing, so a synced delay,
+an LFO or a volume ducker keeps time with the song: change the tempo, or let a tempo automation clip
+change it, and its beat follows. While the transport is stopped or counting in, it is told the song
+stands still.
+
 ## Known limits
 
 - A Peak or Envelope Controller drives one control, and not the tempo. Its target follows the level
@@ -257,7 +265,8 @@ you change it.
 - Automating a Maximizer's look-ahead or its on/off switch moves its track out of time with the
   others while the automation plays. A Maximizer with look-ahead placed before a sidechained
   Compressor on the same track makes the compressor react early by the look-ahead.
-- No third-party effects.
+- An installed effect is not told the loop region, and applied to a selection in the audio editor
+  it is told the song stands still at the start.
 - An impulse response file is cut at the Decay setting, so the reverb plays at most its first
   4 seconds.
 - The Stutter was given its automation clip for this manual but not played under it, and the
