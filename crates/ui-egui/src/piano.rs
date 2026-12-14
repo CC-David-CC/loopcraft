@@ -1061,18 +1061,26 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // the press held before this frame, the press made in it, and that press's own release.
     let resizing = matches!(app.piano.drag, Some(Drag::Resize { .. }));
     let down = ui.input(|i| i.pointer.primary_down());
+    // Escape goes with the press it comes during: the one held from before this frame (until its
+    // release), or the one made in it (until its own).
     let (mut before, mut press_event, mut after) = (None, None, None);
-    let escaped = ui.input(|i| {
+    let (mut escaped_held, mut escaped_new) = (false, false);
+    ui.input(|i| {
         for e in &i.raw.events {
-            if let egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers } = e {
-                match (*pressed, press_event.is_some()) {
-                    (true, _) => (press_event, after) = (Some((*pos, *modifiers)), None),
+            match e {
+                egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers } => match (*pressed, press_event.is_some()) {
+                    (true, _) => (press_event, after, escaped_new) = (Some((*pos, *modifiers)), None, false),
                     (false, true) => after = after.or(Some((*pos, *modifiers))),
                     (false, false) => before = before.or(Some((*pos, *modifiers))),
-                }
+                },
+                egui::Event::Key { key: Key::Escape, pressed: true, .. } => match (press_event.is_some(), before.is_some(), after.is_some()) {
+                    (true, _, false) => escaped_new = true,
+                    (false, false, _) => escaped_held = true,
+                    _ => {}
+                },
+                _ => {}
             }
         }
-        i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, .. }))
     });
     // A press at `at` on the right edge of one of `list` (the channel's notes as the press finds
     // them), for a tool that resizes, and what it takes hold of with the selection `view` has.
@@ -1093,8 +1101,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         app.piano.resize_dropped = false;
         app.piano.edge_press = edge_press_at(at, modifiers, notes, &app.piano);
     }
-    // The release of the press waiting on an edge, where it was let go and with which modifiers.
-    let released = if press_event.is_some() && deferred.is_none() { after } else { before };
+    // The release of the press waiting on an edge, where it was let go and with which modifiers,
+    // and whether Escape came during that press.
+    let (released, escaped) = if press_event.is_some() && deferred.is_none() { (after, escaped_new) } else { (before, escaped_held) };
     if app.piano.edge_press.is_some() && !resizing {
         let same = app.piano.edge_press.as_ref().is_some_and(|press| press.within == (channel, pattern) && press.notes.0 == ch.id && press.notes.1 == *notes);
         if escaped || !same {
@@ -1354,6 +1363,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let press = live.and_then(|list| edge_press_at(at, modifiers, list, &app.piano));
         app.piano.resize_dropped = false;
         match (press, after) {
+            // Escape during it, or a window without the keyboard, lets go of it as of any resize.
+            (Some(_), Some(_)) if escaped_new || !ui.input(|i| i.focused) => {}
             (Some(press), Some((to, up))) => {
                 let step = snap_with(up.alt);
                 let held: Vec<(usize, Note)> = press.group.iter().filter_map(|&j| Some((j, press.notes.1.get(j)?.clone()))).collect();
@@ -2047,6 +2058,30 @@ mod tests {
         h.run_steps(3);
         assert_eq!(notes(&h), [(0, 144, 60), (192, 192, 64)], "both resizes land");
         assert!(h.state().piano.drag.is_none() && h.state().piano.edge_press.is_none());
+
+        // Again, with Escape between the second press and its release: the first lands, the second not.
+        let path = [cell(&h, 141.0, 60), cell(&h, 192.0, 60)];
+        hold_through(&mut h, &path, Modifiers::NONE);
+        let (b, b_to) = (cell(&h, 381.0, 64), cell(&h, 480.0, 64));
+        let escape = |pressed| egui::Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: none };
+        let second =
+            [egui::Event::PointerMoved(b), button(b, true, none), egui::Event::PointerMoved(b_to), escape(true), escape(false), button(b_to, false, none)];
+        h.input_mut().events.push(button(path[1], false, none));
+        h.input_mut().events.extend(second);
+        h.run_steps(3);
+        assert_eq!(notes(&h), [(0, 192, 60), (192, 192, 64)], "the first lands, the one Escape let go of does not");
+
+        // And with the window losing the keyboard in that frame: neither lands.
+        let path = [cell(&h, 189.0, 60), cell(&h, 240.0, 60)];
+        hold_through(&mut h, &path, Modifiers::NONE);
+        let second = [egui::Event::PointerMoved(b), button(b, true, none), egui::Event::PointerMoved(b_to), button(b_to, false, none)];
+        h.input_mut().focused = false;
+        h.input_mut().events.push(button(path[1], false, none));
+        h.input_mut().events.extend(second);
+        h.run_steps(3);
+        h.input_mut().focused = true;
+        h.run_steps(1);
+        assert_eq!(notes(&h), [(0, 192, 60), (192, 192, 64)], "nothing lands without the keyboard");
     }
 
     #[test]
