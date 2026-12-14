@@ -42,7 +42,7 @@ the project.
 1. Click **Add knob**, **Add slider** or **Add button**. A new control is named after its kind
    ("Knob 1") and is linked to nothing yet: it reads *Not linked* and does not move.
 2. Move the parameter you want it to drive (a channel's volume, an instrument or effect knob, a
-   send, the tempo…), then right-click the control and choose **Link to …**, which names that last
+   send, the tempo, an effect slot's on/off switch in the mixer…), then right-click the control and choose **Link to …**, which names that last
    tweaked parameter. The control now shows where the parameter stands, and the line under its name
    says what it moves.
 3. Drag a knob up and down, or drag or click in a slider's slot: the parameter follows across its

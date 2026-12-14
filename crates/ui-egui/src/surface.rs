@@ -82,10 +82,20 @@ fn cell_ui(app: &mut LoopcraftApp, ui: &mut Ui, n: usize, control: &SurfaceContr
     let resp = match control.kind {
         ControlKind::Knob => {
             let rect = Rect::from_center_size(face.center(), vec2(48.0, 48.0));
-            let moved = widgets::knob(app, ui, &id, rect, at, at, &hint);
-            let resp = ui.ctx().read_response(egui::Id::new(&id));
+            // While it is dragged the knob goes from where the drag has taken it, not from where its
+            // parameter landed: a parameter of choices rounds every move, and a drag made of moves
+            // smaller than half a choice would otherwise never get to the next one.
+            let (held, widget) = (egui::Id::new(&id).with("held"), egui::Id::new(&id));
+            let dragged = ui.ctx().is_being_dragged(widget);
+            if !dragged {
+                ui.ctx().data_mut(|d| d.remove::<(u64, f32)>(held));
+            }
+            let from = ui.ctx().data(|d| d.get_temp::<(u64, f32)>(held)).filter(|(gesture, _)| dragged && *gesture == app.gesture).map_or(at, |(_, v)| v);
+            let moved = widgets::knob(app, ui, &id, rect, from, at, &hint);
+            let resp = ui.ctx().read_response(widget);
             if let Some(to) = moved.filter(|_| linked.is_some()) {
                 let key = app.drag_key(&id);
+                ui.ctx().data_mut(|d| d.insert_temp(held, (app.gesture, to)));
                 app.exec("surface.move", json!({"control": n, "value": to, "drag": key}));
             }
             resp
@@ -137,8 +147,12 @@ fn slider(app: &mut LoopcraftApp, ui: &Ui, n: usize, rect: Rect, at: f32, linked
         resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()).map(|ptr| (travel.bottom() - ptr.y) / travel.height().max(1.0))
     };
     if let Some(to) = new.filter(|_| linked) {
-        let key = app.drag_key(&id);
-        app.exec("surface.move", json!({"control": n, "value": to.clamp(0.0, 1.0), "drag": key}));
+        // A drag is one undo step; each click in the slot, and each key, is a step of its own.
+        let mut params = json!({"control": n, "value": to.clamp(0.0, 1.0)});
+        if resp.dragged() {
+            params["drag"] = json!(app.drag_key(&id));
+        }
+        app.exec("surface.move", params);
     }
     resp
 }
@@ -181,7 +195,7 @@ fn menu(app: &mut LoopcraftApp, resp: &egui::Response, n: usize, control: &Surfa
 #[cfg(test)]
 mod tests {
     use loopcraft_engine::Session;
-    use loopcraft_project::Target;
+    use loopcraft_project::{PluginKind, Target, drum};
 
     use super::*;
 
@@ -192,8 +206,7 @@ mod tests {
     }
 
     /// A click that is whole within one frame: the harness's frames are long, and a slow press is no click.
-    fn click(h: &mut Harness<'_>, id: &str, button: egui::PointerButton) {
-        let at = place(h, id).center();
+    fn click_at(h: &mut Harness<'_>, at: egui::Pos2, button: egui::PointerButton) {
         h.event(egui::Event::PointerMoved(at));
         for pressed in [true, false] {
             h.event(egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE });
@@ -201,14 +214,25 @@ mod tests {
         h.run_steps(3);
     }
 
-    #[test]
-    fn controls_are_built_linked_and_moved_in_the_window() {
+    fn click(h: &mut Harness<'_>, id: &str, button: egui::PointerButton) {
+        let at = place(h, id).center();
+        click_at(h, at, button);
+    }
+
+    /// The app with the Control creator open.
+    fn window() -> Harness<'static> {
         let mut session = Session::default();
         session.view.browser = false;
         let mut h = Harness::builder().with_size(vec2(1400.0, 860.0)).build_eframe(|_| LoopcraftApp::new(session));
         h.run_steps(3);
         h.state_mut().invoke("tools.controlCreator");
         h.run_steps(3);
+        h
+    }
+
+    #[test]
+    fn controls_are_built_linked_and_moved_in_the_window() {
+        let mut h = window();
 
         // Added from the strip, one of each kind.
         for id in ["surface.addKnob", "surface.addSlider", "surface.addButton"] {
@@ -228,25 +252,57 @@ mod tests {
         click(&mut h, "surface.1.menu.link", egui::PointerButton::Primary);
         assert_eq!(h.state().session.project.surface[1].target, Some(Target::InsertVolume { insert: 4 }));
         let slot = place(&h, "surface.1");
-        h.event(egui::Event::PointerMoved(slot.center_top() + vec2(0.0, 2.0)));
-        for pressed in [true, false] {
-            let pos = slot.center_top() + vec2(0.0, 2.0);
-            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
-        }
-        h.run_steps(3);
-        assert!(h.state().session.project.mixer[4].volume > 1.0, "near the top of the slot: above unity");
+        click_at(&mut h, slot.center_top() + vec2(0.0, 2.0), egui::PointerButton::Primary);
+        let first = h.state().session.project.mixer[4].volume;
+        assert!(first > 1.0, "near the top of the slot: above unity");
+        // Each click is an undo step of its own.
+        click_at(&mut h, slot.center(), egui::PointerButton::Primary);
+        assert!(h.state().session.project.mixer[4].volume < first);
+        h.state_mut().exec("edit.undo", json!({}));
+        assert_eq!(h.state().session.project.mixer[4].volume, first, "undo goes back to the first click");
 
-        // A button switches what it is linked to.
-        h.state_mut().exec("surface.link", json!({"control": 2, "target": {"type": "channel-volume", "channel": 1}}));
-        h.run_steps(2);
+        // A button links to an effect's switch flicked in the mixer, and switches it.
+        h.state_mut().exec("mixer.select", json!({"insert": 1}));
+        h.state_mut().exec("mixer.addEffect", json!({"insert": 1, "kind": "reverb"}));
+        h.state_mut().plugin_windows.clear();
+        h.run_steps(3);
+        click(&mut h, "mixer.slot0.enabled", egui::PointerButton::Primary);
+        let fx = |h: &Harness<'_>| h.state().session.project.mixer[1].effects[0].enabled;
+        assert!(!fx(&h), "the mixer's switch put it off");
+        click(&mut h, "surface.2", egui::PointerButton::Secondary);
+        click(&mut h, "surface.2.menu.link", egui::PointerButton::Primary);
+        assert_eq!(h.state().session.project.surface[2].target, Some(Target::EffectEnabled { insert: 1, slot: 0 }));
         click(&mut h, "surface.2", egui::PointerButton::Primary);
-        let volume = h.state().session.project.channels[0].volume;
+        assert!(fx(&h));
         click(&mut h, "surface.2", egui::PointerButton::Primary);
-        assert_eq!((volume, h.state().session.project.channels[0].volume), (0.0, 1.0));
+        assert!(!fx(&h));
 
         // Removed from its menu.
         click(&mut h, "surface.0", egui::PointerButton::Secondary);
         click(&mut h, "surface.0.menu.remove", egui::PointerButton::Primary);
         assert_eq!(h.state().session.project.surface.len(), 2);
+    }
+
+    #[test]
+    fn a_slow_drag_steps_a_knob_through_a_parameter_of_choices() {
+        let mut h = window();
+        h.state_mut().exec("surface.add", json!({"target": {"type": "channel-param", "channel": 1, "param": drum::KIND}}));
+        h.run_steps(3);
+        let kind = |h: &Harness<'_>| h.state().session.project.channels[0].plugin.get(drum::KIND);
+        assert_eq!(kind(&h), 0.0);
+        // Moves far smaller than half a choice each, the length of the knob's travel in all.
+        let mut at = place(&h, "surface.0").center();
+        h.event(egui::Event::PointerMoved(at));
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.run_steps(1);
+        for _ in 0..50 {
+            at.y -= 3.0;
+            h.event(egui::Event::PointerMoved(at));
+            h.run_steps(1);
+        }
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+        assert_eq!(kind(&h), PluginKind::DrumSynth.params()[drum::KIND].max, "the knob went the whole way round");
+        assert_eq!(h.state().session.history().0.len(), 2, "adding it, and the one drag");
     }
 }
