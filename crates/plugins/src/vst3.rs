@@ -63,15 +63,21 @@ unsafe impl Sync for Module {}
 
 static MODULES: Mutex<Vec<(PathBuf, Weak<Module>)>> = Mutex::new(Vec::new());
 
+/// A C character as its byte. `c_char` is `i8` on some targets and `u8` on others, so this
+/// reinterprets the bits instead of casting (where it is `u8` already, a cast is a needless one).
+pub(crate) fn byte(c: std::ffi::c_char) -> u8 {
+    u8::from_ne_bytes(c.to_ne_bytes())
+}
+
 /// The text in a fixed C string field of the plugin's.
 fn field(chars: &[std::ffi::c_char]) -> String {
-    let bytes: Vec<u8> = chars.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
+    let bytes: Vec<u8> = chars.iter().take_while(|c| **c != 0).map(|c| byte(*c)).collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// A class id as 32 hex digits, and back.
 pub fn hex(cid: &TUID) -> String {
-    cid.iter().map(|b| format!("{:02X}", *b as u8)).collect()
+    cid.iter().map(|b| format!("{:02X}", byte(*b))).collect()
 }
 
 fn from_hex(text: &str) -> Option<TUID> {

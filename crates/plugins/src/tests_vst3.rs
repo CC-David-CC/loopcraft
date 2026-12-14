@@ -18,7 +18,7 @@ use vst3::Steinberg::{
 };
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
-use crate::vst3::{Module, hex, load, remember};
+use crate::vst3::{Module, byte, hex, load, remember};
 
 const SYNTH: TUID = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 const HALF: TUID = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
@@ -193,8 +193,8 @@ impl IPluginFactoryTrait for Factory {
     unsafe fn createInstance(&self, cid: FIDString, iid: FIDString, obj: *mut *mut c_void) -> tresult {
         let wanted = unsafe { std::slice::from_raw_parts(cid.cast::<u8>(), 16) };
         let instrument = match wanted {
-            w if w == SYNTH.map(|b| b as u8) => true,
-            w if w == HALF.map(|b| b as u8) => false,
+            w if w == SYNTH.map(byte) => true,
+            w if w == HALF.map(byte) => false,
             _ => return kInvalidArgument,
         };
         let iid = unsafe { std::slice::from_raw_parts(iid.cast::<u8>(), 16) };
@@ -233,6 +233,13 @@ fn the_audio_classes_are_listed_by_their_ids() {
     let module = module();
     let ids: Vec<&str> = module.plugins.iter().map(|d| d.id.as_str()).collect();
     assert_eq!(ids, ["0102030405060708090A0B0C0D0E0F10", "100F0E0D0C0B0A090807060504030201"]);
+}
+
+#[test]
+fn class_id_bytes_with_the_high_bit_set_read_as_themselves() {
+    let cid: TUID = [0xFF, 0x80, 0x7F, 0, 1, 0xFE, 0xAB, 0xCD, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x81_u8].map(|b| b as std::ffi::c_char);
+    assert_eq!(hex(&cid), "FF807F0001FEABCD1020304050607081");
+    assert_eq!(cid.map(byte)[..2], [0xFF, 0x80]);
 }
 
 #[test]
