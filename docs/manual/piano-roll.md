@@ -1,7 +1,7 @@
 # Piano roll
 
 What you can do here: write and edit the notes of one channel in one pattern, with six tools, chord
-stamps, a scale to snap to, a menu of note tools and a lane for velocity, pan and fine pitch.
+stamps, a scale to snap to, a menu of note tools and a lane for velocity, pan, fine pitch and the filter.
 
 Open it with <kbd>F7</kbd>, with **Piano roll** in a channel's menu in the rack, or by clicking a
 channel's note miniature. It edits the selected channel in the selected pattern.
@@ -99,15 +99,21 @@ and has **Apply** (<kbd>Enter</kbd>) and **Close** (<kbd>Esc</kbd>). Apply is on
 ## Note properties
 
 Double-click or <kbd>Alt</kbd>+click a note, or choose **Tools ▸ Properties…**, for its velocity, pan, fine pitch in
-cents, start and length in ticks, and its mute and slide switches. With several notes selected the
+cents, filter cutoff and resonance, start and length in ticks, and its mute and slide switches. With several notes selected the
 dialog changes them all by the amounts you set.
+
+A note's **Filter cutoff** and **Resonance** run from -1 to 1 and are added to the instrument's own
+cutoff and resonance knobs as the note starts: -0.5 closes the filter half the knob's travel for that
+note alone, 0 leaves it as the knob is. They work on the instruments with a filter (Sampler with its
+filter on, Triple Osc, Bass Line, SuperSaw, Wavetable); every other instrument ignores them.
 
 ![The note properties dialog for one note](images/piano-roll-properties.png)
 
 ## The event lane
 
 The strip under the grid shows one stem per note. Drag a stem's handle up or down. The button at its
-left chooses what the stems show (**Velocity**, **Pan** or **Fine pitch**) and offers **LFO…** and
+left chooses what the stems show (**Velocity**, **Pan**, **Fine pitch**, **Filter cutoff** or
+**Resonance**) and offers **LFO…** and
 **Scale levels…** to shape them across many notes.
 
 Notes are shaded by velocity; **View ▸ Velocity shading** switches that off.
@@ -167,4 +173,4 @@ long"), so a screen reader speaks it. The rest is under
 - The keyboard's cursor writes plain notes: stamps, the scale snap, velocity and the event lane
   are the pointer's.
 - Arpeggiate works on chords; on single notes it changes nothing.
-- No per-note filter or release settings.
+- No per-note release settings. Per-note filter settings are not written to exported MIDI files.

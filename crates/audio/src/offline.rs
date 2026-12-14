@@ -207,7 +207,7 @@ impl Offline {
                 match (self.r.playing, held) {
                     (true, _) => Phase::Whole { held, tail },
                     (false, 1..) => Phase::Whole { held: held.saturating_sub(BLOCK), tail },
-                    (false, 0) if tail == 0 || (quiet && self.r.voices.is_empty()) => Phase::Done,
+                    (false, 0) if tail == 0 || (quiet && !self.r.sounds_within(tail)) => Phase::Done,
                     (false, 0) => Phase::Whole { held, tail: tail.saturating_sub(BLOCK) },
                 }
             }
@@ -241,7 +241,7 @@ impl Offline {
             Phase::Tail(0) | Phase::Done => Phase::Done,
             Phase::Tail(tail) => {
                 let frames = tail.min(BLOCK);
-                if self.more(frames) && self.r.voices.is_empty() { Phase::Done } else { Phase::Tail(tail - frames) }
+                if self.more(frames) && !self.r.sounds_within(tail - frames) { Phase::Done } else { Phase::Tail(tail - frames) }
             }
         };
     }

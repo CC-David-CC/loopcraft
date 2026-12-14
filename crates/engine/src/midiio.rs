@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use loopcraft_audio::channel::{self, Event, Played};
+use loopcraft_audio::channel::{self, Event, Played, Tone};
 use loopcraft_dsp::SoundFont;
 use loopcraft_midi::{self as midi, What, cc};
 use loopcraft_project::{
@@ -1498,6 +1498,7 @@ fn file_of(project: &Project, pattern: usize, song: bool, single: bool, expand: 
                 }
                 r.lost("note pans", usize::from(n.pan != 0.0));
                 r.lost("note fine pitches", usize::from(n.fine != 0.0));
+                r.lost("note filter cutoffs and resonances", usize::from(n.cutoff != 0.0 || n.resonance != 0.0));
                 events.clear();
                 if expand {
                     chord.clear();
@@ -1507,15 +1508,34 @@ fn file_of(project: &Project, pattern: usize, song: bool, single: bool, expand: 
                         if together.next().is_some_and(|first| !std::ptr::eq(first, n)) {
                             continue;
                         }
-                        chord.extend(std::iter::once(n).chain(together).take(16).map(|m| m.key));
-                        chord.sort_unstable();
-                        chord.dedup();
+                        // (A MIDI file has no note filter: the tones are their keys.)
+                        chord.extend(std::iter::once(n).chain(together).take(16).map(|m| Tone::of(m.key)));
+                        Tone::order(&mut chord);
                     }
                     let seed = n.start.wrapping_mul(131).wrapping_add(*id);
-                    let played = Played { key: n.key, vel: n.vel, pan: n.pan, fine: n.fine.clamp(-100.0, 100.0) / 100.0, len: f64::from(n.len.max(1)), seed };
+                    let played = Played {
+                        key: n.key,
+                        vel: n.vel,
+                        pan: n.pan,
+                        fine: n.fine.clamp(-100.0, 100.0) / 100.0,
+                        cutoff: 0.0,
+                        resonance: 0.0,
+                        len: f64::from(n.len.max(1)),
+                        seed,
+                    };
                     channel::expand(&project.channels, ch, &played, &chord, &mut events);
                 } else {
-                    events.push(Event { channel: ch, at: 0.0, key: n.key, vel: n.vel, pan: 0.0, fine: 0.0, len: f64::from(n.len.max(1)) });
+                    events.push(Event {
+                        channel: ch,
+                        at: 0.0,
+                        key: n.key,
+                        vel: n.vel,
+                        pan: 0.0,
+                        fine: 0.0,
+                        cutoff: 0.0,
+                        resonance: 0.0,
+                        len: f64::from(n.len.max(1)),
+                    });
                 }
                 for e in &events {
                     let (Some(out), Some(owner), Some(on)) = (notes.get_mut(e.channel), project.channels.get(e.channel), midi_channels.get(e.channel)) else {

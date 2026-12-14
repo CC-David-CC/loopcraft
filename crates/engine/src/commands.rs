@@ -154,8 +154,15 @@ pub const CORE: &[Command] = &[
     cmd("pattern.clear", "Clear", "Patterns/Clear", "", "pattern?", pattern_clear),
     cmd("pattern.set", "Rename and color", "", "F2", "pattern?, name?, color? (#rrggbb)", pattern_set),
     cmd("pattern.select", "Select pattern", "", "", "pattern | delta", pattern_select),
-    cmd("note.add", "Add note", "", "", "channel?, pattern?, start (ticks), key, len? (ticks), vel? (0–1), pan? (-1–1)", note_add),
-    cmd("note.set", "Change note", "", "", "channel?, pattern?, index, start?, key?, len?, vel?, pan?", note_set),
+    cmd(
+        "note.add",
+        "Add note",
+        "",
+        "",
+        "channel?, pattern?, start (ticks), key, len? (ticks), vel? (0–1), pan? (-1–1), cutoff? (-1–1), resonance? (-1–1)",
+        note_add,
+    ),
+    cmd("note.set", "Change note", "", "", "channel?, pattern?, index, start?, key?, len?, vel?, pan?, cutoff?, resonance?", note_set),
     cmd("note.remove", "Delete note", "", "", "channel?, pattern?, index", note_remove),
     cmd(
         "note.edit",
@@ -727,6 +734,8 @@ pub(crate) fn apply_note(p: &Value, n: &mut Note) {
     }
     set_f32(p, "vel", &mut n.vel, 0.0, 1.0);
     set_f32(p, "pan", &mut n.pan, -1.0, 1.0);
+    set_f32(p, "cutoff", &mut n.cutoff, -1.0, 1.0);
+    set_f32(p, "resonance", &mut n.resonance, -1.0, 1.0);
 }
 
 fn note_add(s: &mut Session, p: &Value) -> Result<Value> {

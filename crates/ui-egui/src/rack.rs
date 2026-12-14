@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use egui::{Align2, PointerButton, Pos2, Rect, Response, Sense, Ui, pos2, vec2};
-use loopcraft_audio::channel::{MAX_EVENTS, Played, expand};
+use loopcraft_audio::channel::{MAX_EVENTS, Played, Tone, expand};
 use loopcraft_engine::{Session, steps};
 use loopcraft_project::{ClipSource, Note, PluginKind, Project, ROOT_KEY, STEP, drum_pads};
 use serde_json::json;
@@ -202,12 +202,21 @@ fn sounding(session: &Session, tick: f64) -> Vec<u32> {
                     if together.next().is_some_and(|first| !std::ptr::eq(first, n)) {
                         continue;
                     }
-                    chord.extend(std::iter::once(n).chain(together).take(MAX_CHORD).map(|m| m.key));
-                    chord.sort_unstable();
-                    chord.dedup();
+                    // (Which steps light goes by the keys alone: the tones' filters are left out.)
+                    chord.extend(std::iter::once(n).chain(together).take(MAX_CHORD).map(|m| Tone::of(m.key)));
+                    Tone::order(&mut chord);
                 }
                 let seed = n.start.wrapping_mul(131).wrapping_add(*id);
-                let played = Played { key: n.key, vel: n.vel, pan: n.pan, fine: n.fine.clamp(-100.0, 100.0) / 100.0, len: f64::from(n.len.max(1)), seed };
+                let played = Played {
+                    key: n.key,
+                    vel: n.vel,
+                    pan: n.pan,
+                    fine: n.fine.clamp(-100.0, 100.0) / 100.0,
+                    cutoff: 0.0,
+                    resonance: 0.0,
+                    len: f64::from(n.len.max(1)),
+                    seed,
+                };
                 events.clear();
                 expand(channels, row, &played, &chord, &mut events);
                 // A step lights for a whole sixteenth, however short its note.

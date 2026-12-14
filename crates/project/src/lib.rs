@@ -51,6 +51,11 @@ pub struct Note {
     pub pan: f32,
     /// Fine pitch in cents, -100..100.
     pub fine: f32,
+    /// What the note adds to its instrument's filter cutoff, -1..1 of the knob's whole travel
+    /// (0 leaves the knob as it is). An instrument without a filter ignores it.
+    pub cutoff: f32,
+    /// What the note adds to its instrument's filter resonance, -1..1 as `cutoff`.
+    pub resonance: f32,
     /// A muted note stays in the pattern but makes no sound.
     pub muted: bool,
     /// A slide note starts no sound of its own: it glides the notes its channel is holding to
@@ -60,7 +65,7 @@ pub struct Note {
 
 impl Default for Note {
     fn default() -> Self {
-        Note { start: 0, len: STEP, key: ROOT_KEY, vel: 0.78, pan: 0.0, fine: 0.0, muted: false, slide: false }
+        Note { start: 0, len: STEP, key: ROOT_KEY, vel: 0.78, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, muted: false, slide: false }
     }
 }
 
