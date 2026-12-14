@@ -333,12 +333,22 @@ fn cut_taken(handoffs: &mut [Handoff], voice: u64, frame: u64) {
 /// Mono legato: held voice `v` plays the note of [`Gate::seq`] `cue` from block frame `at`, held
 /// for `gate` frames, with the step it plays; the note it played ends there.
 fn take_over(gates: &mut [Gate], v: &mut Voice, at: usize, (gate, played, cue): (f64, Option<(usize, u8)>, u64)) {
+    v.legato(at, gate, played);
+    hand_gate(gates, v, at, cue);
+}
+
+/// At block frame `at`, held voice `v` goes on from the note it played to the note of
+/// [`Gate::seq`] `cue`: the gate of the one ends there, and the voice plays the other's. Until
+/// then a cut of the voice ends the gate it plays ([`cut_gate`]).
+fn hand_gate(gates: &mut [Gate], v: &mut Voice, at: usize, cue: u64) {
+    if v.cue == cue {
+        return;
+    }
     if let Some(g) = gates.iter_mut().find(|g| !g.hosted && v.cue != 0 && g.seq == v.cue) {
         g.cut = g.cut.min((at as f64).max(g.on));
         g.voiced = false;
     }
     v.cue = cue;
-    v.legato(at, gate, played);
     // A cut already waiting for the voice ends the new note there too.
     voice_gate(gates, v);
 }
@@ -1368,7 +1378,9 @@ impl Renderer {
             && s.porta() > 0.0
             && let Some(v) = self.voices.iter_mut().rfind(held)
         {
-            take_over(&mut self.gates, v, at, (gate, played, self.gate_seq));
+            // The voice is held for the new note; its gate is handed over at its frame
+            // ([`Renderer::take_or_restart`]), so a cut before then ends the note it plays.
+            v.legato(at, gate, played);
             // Its glide and filter wait for its frame, after those due by then: of two at one frame the later wins.
             let glide = Some((f32::from(e.key) + e.fine, frames));
             // Should the voice end before then, the note starts one of its own there, cut off
@@ -1963,11 +1975,13 @@ impl Renderer {
         }
         for i in from..to {
             let Some(h) = self.handoffs.get(i).copied() else { break };
-            if h.note.is_some() || self.voices.iter().any(|v| v.id == h.voice && v.held_at(at)) {
+            // (A legato note that started a voice of its own has nothing left to hand over.)
+            let slide = |s: &Handoff| s.note.is_none() && s.glide.is_some();
+            if !slide(&h) || self.voices.iter().any(|v| v.id == h.voice && v.held_at(at)) {
                 continue;
             }
             let slides = self.handoffs.get(from..to).unwrap_or_default();
-            let bent = |id: u64| slides.iter().any(|s| s.note.is_none() && s.voice == id);
+            let bent = |id: u64| slides.iter().any(|s| slide(s) && s.voice == id);
             let held = |v: &&Voice| v.channel_id == h.channel && v.held_at(at) && !bent(v.id);
             let voice = self.voices.iter().rfind(held).map_or(u64::MAX, |v| v.id);
             if let Some(h) = self.handoffs.get_mut(i) {
@@ -1981,13 +1995,15 @@ impl Renderer {
         }
     }
 
-    /// The legato note of `self.handoffs[i]`, at block frame `at`, if its voice is no longer
-    /// held there: it takes over the last voice of its channel held there, or starts a voice of
-    /// its own ([`Renderer::taken_at`]). Answers whether it did either.
+    /// The legato note of `self.handoffs[i]`, at block frame `at`: its voice, still held there,
+    /// plays its gate from there ([`hand_gate`]); else it takes over the last voice of its
+    /// channel held there, or starts a voice of its own ([`Renderer::taken_at`]). Answers
+    /// whether it did either of those.
     fn take_or_restart(&mut self, channels: &[Channel], clock: u64, at: usize, i: usize) -> bool {
         let Some(h) = self.handoffs.get(i).copied() else { return false };
         let Some(again) = h.note else { return false };
-        if self.voices.iter().any(|v| v.id == h.voice && v.held_at(at)) {
+        if let Some(v) = self.voices.iter_mut().find(|v| v.id == h.voice && v.held_at(at)) {
+            hand_gate(&mut self.gates, v, at, again.cue);
             return false;
         }
         // (A rack edit may have moved the channel since.)
@@ -2006,7 +2022,7 @@ impl Renderer {
             // It is a note of its own, glided by nothing (not the voice that was to take it,
             // fading out if it is still there) and kept in mind at its first frame.
             if let Some(h) = self.handoffs.get_mut(i) {
-                (h.voice, h.note) = (u64::MAX, None);
+                *h = Handoff { voice: u64::MAX, shift: None, glide: None, note: None, ..*h };
             }
             true
         } else {

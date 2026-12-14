@@ -726,19 +726,49 @@ fn a_legato_note_that_starts_in_place_of_a_voice_that_ran_out_cuts_off_its_cut_g
 
 #[test]
 fn a_legato_note_whose_voice_a_restarted_note_cut_off_starts_its_own() {
-    // A tone held under a note half a second long, which a restarted note of another channel
-    // cuts off just after 0.25 s (its sample ran out): a legato note of the tone's at that frame
-    // finds no voice held, its own fading out, and starts one of its own, in any size of block.
-    let (p, bank) = short_sample(SR / 5, 50.0, vec![]);
-    let mut sampled = Channel { volume: 0.0, ..p.channels.into_iter().next().unwrap_or_default() };
-    assert!(sampled.settings.set("cut", 1.0));
-    let held = tone(&[("cut_by", 1.0), ("mono", 1.0), ("porta", 50.0)]);
-    let (e5, d5) = (Note { start: 49, len: 47, ..at(0, 1, 64) }, Note { start: 49, len: 47, ..at(0, 1, 62) });
-    let p = project(vec![(sampled, vec![at(0, 4, 60), e5]), (held, vec![at(0, 4, 57), d5])]);
+    // A tone held under a note half a second long, which an Envelope Controller follows, and
+    // which a restarted note of another channel cuts off just after 0.25 s (its sample ran out):
+    // a legato note of the tone's at that frame (its voice fading out), or a few milliseconds
+    // later, finds no voice held and starts one of its own, in any size of block. The controller
+    // holds on through that note.
+    use loopcraft_project::envelope_controller as ev;
+    for start in [49, 50] {
+        let (p, bank) = short_sample(SR / 5, 50.0, vec![]);
+        let mut sampled = Channel { volume: 0.0, ..p.channels.into_iter().next().unwrap_or_default() };
+        assert!(sampled.settings.set("cut", 1.0));
+        let held = tone(&[("cut_by", 1.0), ("mono", 1.0), ("porta", 50.0)]);
+        let (e5, d5) = (Note { start: 49, len: 47, ..at(0, 1, 64) }, Note { start, len: 47, ..at(0, 1, 62) });
+        let mut p = project(vec![(sampled, vec![at(0, 4, 60), e5]), (held, vec![at(0, 4, 57), d5])]);
+        let mut envelope = Plugin::new(PluginKind::EnvelopeController);
+        for (param, value) in [(ev::ATTACK, 1.0), (ev::DECAY, 1.0), (ev::SUSTAIN, 1.0), (ev::RELEASE, 5.0), (ev::TRIGGER, 1.0), (ev::CHANNEL, 2.0)] {
+            assert!(envelope.set(param, value));
+        }
+        p.mixer[1].effects = vec![EffectSlot { plugin: envelope, ..EffectSlot::default() }];
+        let heard = same_in_any_blocks(&p, &bank, 0.5);
+        // D5 from its first frame on, not A4 gliding there.
+        let d5 = hz_of(&heard, 0.28, 0.31);
+        assert!((d5 / 293.66 - 1.0).abs() < 0.01, "tick {start}: {d5} Hz");
+        // Where the controller is at 0.3 s, in one block to there or in blocks of 240 frames.
+        let levels = [7200, 240].map(|frames| {
+            let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), SR as f32);
+            r.play();
+            live(&mut r, frames, 0.3);
+            r.fx.get(1).and_then(|chain| chain.level(0)).unwrap_or(f32::NAN)
+        });
+        assert!(levels[0] > 0.5 && (levels[0] - levels[1]).abs() < 1e-3, "tick {start}: {levels:?}");
+    }
+}
+
+#[test]
+fn a_slide_on_the_frame_of_a_legato_note_that_starts_its_own_voice_bends_it() {
+    // A fifth of a second of sample under a note held half a second; at 0.25 s E5, legato,
+    // after the sample has run out, starts a voice of its own, and a slide to G5 there bends
+    // it, in any size of block.
+    let slide = Note { start: 48, len: 6, slide: true, ..at(0, 1, 67) };
+    let (p, bank) = short_sample(SR / 5, 20.0, vec![at(0, 4, 60), Note { start: 48, len: 24, ..at(0, 1, 64) }, slide]);
     let heard = same_in_any_blocks(&p, &bank, 0.5);
-    // D5 from its first frame on, not A4 gliding there.
-    let d5 = hz_of(&heard, 0.27, 0.3);
-    assert!((d5 / 293.66 - 1.0).abs() < 0.01, "{d5} Hz");
+    let (c5, g5) = (hz_of(&heard, 0.01, 0.09), hz_of(&heard, 0.3, 0.33));
+    assert!((g5 / c5 / 2f64.powf(7.0 / 12.0) - 1.0).abs() < 0.02, "{c5} Hz, then {g5} Hz");
 }
 
 #[test]
