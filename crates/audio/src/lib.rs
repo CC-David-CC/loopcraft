@@ -1048,6 +1048,11 @@ impl Renderer {
         // What its arpeggio and echoes had still to play goes with it.
         self.retain_voices(|v| v.played != played || v.delay == 0);
         self.waiting.retain(|w| w.played != played);
+        // A legato note still to take its voice over ends as it starts: should the voice be gone
+        // by then and the note start one of its own, that one is let go at once.
+        for again in self.handoffs.iter_mut().filter_map(|h| h.note.as_mut()).filter(|again| again.played == played) {
+            again.gate = again.gate.min(0.0);
+        }
         for v in self.voices.iter_mut().filter(|v| v.played == played && v.gate.is_infinite()) {
             v.release(false);
         }
@@ -1484,7 +1489,7 @@ impl Renderer {
         let frame = self.elapsed + at as u64;
         for v in &mut self.voices {
             // (One that started before, in this block or one before it, not with it.)
-            if (v.delay < at || v.sounded()) && channel::cuts(channels, e.channel, v.channel) {
+            if (v.delay < at || v.started_before()) && channel::cuts(channels, e.channel, v.channel) {
                 v.choke(at);
                 cut_gate(&mut self.gates, v);
                 cut_taken(&mut self.handoffs, v.id, frame);
@@ -2186,8 +2191,8 @@ impl Renderer {
     /// held (its sample ran out, or a note of another channel cut it off) is played as
     /// [`Renderer::start`] plays a note there. It takes over the last voice of its channel that
     /// has started and is held there; with none, it starts a voice of its own. Then each slide
-    /// there whose voice is no longer held bends the last voice of its channel held there that no
-    /// slide there bends already, if there is one, as it would have been queued for it. Nothing
+    /// there whose voice is no longer held bends the last voice of its channel held there that the
+    /// same slide does not bend already, if there is one, as it would have been queued for it. Nothing
     /// is allocated, but a voice that starts.
     fn taken_at(&mut self, channels: &[Channel], clock: u64, at: usize, due: usize) {
         let frame = clock + at as u64;
@@ -2207,7 +2212,8 @@ impl Renderer {
                 continue;
             }
             let slides = self.handoffs.get(from..to).unwrap_or_default();
-            let bent = |id: u64| slides.iter().any(|s| slide(s) && s.voice == id);
+            // (A voice this slide was queued for already; another slide there bends it all the same.)
+            let bent = |id: u64| slides.iter().any(|s| slide(s) && s.glide == h.glide && s.voice == id);
             let held = |v: &&Voice| v.channel_id == h.channel && v.held_at(at) && !bent(v.id);
             let voice = self.voices.iter().rfind(held).map_or(u64::MAX, |v| v.id);
             if let Some(h) = self.handoffs.get_mut(i) {

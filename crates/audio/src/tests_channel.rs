@@ -781,6 +781,52 @@ fn a_slide_on_the_frame_of_a_legato_note_that_starts_its_own_voice_bends_it() {
 }
 
 #[test]
+fn two_slides_on_the_frame_of_a_legato_note_that_starts_its_own_voice_both_bend_it() {
+    // As above, with two slides at 0.25 s, to G5 and to C6: both bend E5's voice, the one
+    // played later taking it to its pitch, in any size of block.
+    let slides = [67, 72].map(|key| Note { start: 48, len: 6, slide: true, ..at(0, 1, key) });
+    let notes = [at(0, 4, 60), Note { start: 48, len: 24, ..at(0, 1, 64) }].into_iter().chain(slides).collect();
+    let (p, bank) = short_sample(SR / 5, 20.0, notes);
+    let heard = same_in_any_blocks(&p, &bank, 0.5);
+    let (c5, to) = (hz_of(&heard, 0.01, 0.09), hz_of(&heard, 0.3, 0.33));
+    let semis = 12.0 * (to / c5).log2();
+    assert!((semis - 7.0).abs() < 0.3 || (semis - 12.0).abs() < 0.3, "{c5} Hz, then {to} Hz");
+}
+
+#[test]
+fn a_note_that_starts_with_a_legato_note_whose_sample_runs_out_there_is_not_cut_by_it() {
+    // A quarter of a second of sample under a held C5, its last frame the one before C6's
+    // (legato) at 0.25 s, on a channel whose notes cut a tone off; the tone starts at 0.25 s too.
+    // C6 starts a voice of its own there, which does not cut the tone off: they start together.
+    let (p, bank) = short_sample(SR / 4, 20.0, vec![]);
+    let mut sampled = Channel { volume: 0.0, ..p.channels.into_iter().next().unwrap_or_default() };
+    assert!(sampled.settings.set("cut", 1.0));
+    let tone = tone(&[("cut_by", 1.0)]);
+    let p = project(vec![(sampled, vec![at(0, 3, 60), at(2, 2, 72)]), (tone, vec![at(2, 2, 57)])]);
+    let heard = same_in_any_blocks(&p, &bank, 0.5);
+    let x = AudioBuffer { sample_rate: SR, channels: vec![heard] };
+    assert!(energy(&x, 0.3, 0.45) > 0.0, "the tone sounds on");
+}
+
+#[test]
+fn a_legato_key_let_go_before_it_was_played_is_not_held() {
+    // On a mono channel with portamento, C5 is held; between two blocks E5 is pressed and let
+    // go. The voice that was to glide to E5 is let go, and nothing holds E5 after it.
+    let p = project(vec![(tone(&[("mono", 1.0), ("porta", 50.0)]), vec![])]);
+    let mut r = Renderer::new(Arc::new(p), bank(), SR as f32);
+    let mut out = vec![0.0f32; 2 * 256];
+    r.note_on(0, 60, 0.8);
+    r.render(&mut out);
+    r.note_on(0, 64, 0.8);
+    r.note_off(0, 64);
+    for _ in 0..SR as usize / 256 {
+        r.render(&mut out);
+    }
+    let held: Vec<u8> = r.voices.iter().filter(|v| v.held_at(0)).map(|v| v.key).collect();
+    assert!(!held.contains(&64), "{held:?}");
+}
+
+#[test]
 fn a_slide_on_the_frame_a_sample_runs_out_at_bends_the_voice_its_legato_note_starts() {
     // A quarter of a second of sample under a held C5, its last frame the one before C6's
     // (legato) at 0.25 s, where a slide to E6 is too: C6 starts a voice of its own there, which

@@ -552,6 +552,8 @@ pub(crate) struct Voice {
     /// The block frame its `gate` and `choke` count from: `delay` until it plays, then the frame
     /// it has played the block up to ([`Voice::played_to`]).
     counted: usize,
+    /// It started in a block before this one ([`Voice::started_before`]).
+    carried: bool,
     /// Frames until note-off; infinite for held notes.
     pub gate: f64,
     /// The channel and key a player holds down for it; `None` for a note of the song.
@@ -820,6 +822,7 @@ impl Voice {
             pan,
             delay,
             counted: delay,
+            carried: false,
             gate,
             played: None,
             lane: 0,
@@ -1023,10 +1026,10 @@ impl Voice {
         }
     }
 
-    /// Whether it has played a frame: a voice that started in a block before, though its
-    /// `delay` is 0 as a voice's starting at the block's first frame is.
-    pub fn sounded(&self) -> bool {
-        self.rendered.is_some()
+    /// Whether it started in a block before this one, though its `delay` is 0 as a voice's
+    /// starting at this block's first frame is.
+    pub fn started_before(&self) -> bool {
+        self.carried
     }
 
     /// The voice has played the block up to block frame `at` (from its first frame, or from
@@ -1038,6 +1041,7 @@ impl Voice {
     /// A new block starts, `frames` after the last: the voice's frames count from its first, or
     /// from the new block's first.
     pub fn next_block(&mut self, frames: usize) {
+        self.carried |= self.delay < frames;
         self.delay -= self.delay.min(frames);
         self.counted = self.delay;
     }
