@@ -49,6 +49,7 @@ mod slicer;
 pub mod songs;
 pub mod steps;
 mod stretch;
+pub mod surface;
 pub mod templates;
 pub mod tempolane;
 pub mod userpresets;
@@ -103,6 +104,7 @@ pub static COMMANDS: std::sync::LazyLock<Vec<Command>> = std::sync::LazyLock::ne
         jobs::COMMANDS,
         midiio::COMMANDS,
         perform::COMMANDS,
+        surface::COMMANDS,
     ]
     .concat()
 });
@@ -205,6 +207,8 @@ pub struct View {
     /// The list of controller links, and the on-screen keyboard and pads.
     pub remote_control: bool,
     pub touch_controller: bool,
+    /// Tools ▸ Control creator: the control surface, where its controls are added, named and linked.
+    pub control_creator: bool,
     /// The pickers and the smaller tool windows.
     pub tools: views::Tools,
     /// The file settings, the plugin manager or the background options: closed, or the one that is open.
@@ -251,6 +255,7 @@ impl Default for View {
             midi_import: None,
             remote_control: false,
             touch_controller: false,
+            control_creator: false,
             tools: views::Tools::default(),
             workspace: None,
             composer: composer::State::default(),

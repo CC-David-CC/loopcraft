@@ -32,6 +32,10 @@ pub const MAX_EFFECTS: usize = 10;
 pub const MAX_POINTS: usize = 1 << 14;
 /// The most controller links a project holds.
 pub const MAX_LINKS: usize = 256;
+/// The most controls the control surface holds.
+pub const MAX_SURFACE: usize = 128;
+/// The longest name of a control of the control surface, in characters.
+pub const MAX_SURFACE_NAME: usize = 64;
 /// The longest path of a pad's file, in bytes: longer than a file system takes.
 pub const MAX_PATH: usize = 4096;
 /// The range of an audio clip's own gain, in decibels.
@@ -322,6 +326,17 @@ impl Project {
         let mut kept = links.iter();
         r.keep(&mut self.controllers, "a controller link to nothing the project has was dropped", |_| kept.next() == Some(&true));
         r.cap(&mut self.controllers, MAX_LINKS, "a controller link past the most a project holds was dropped");
+        // A control of the surface stays when what it moved is gone, linked to nothing.
+        let gone: Vec<bool> = self.surface.iter().map(|c| c.target.as_ref().is_some_and(|target| self.automation_scale(target).is_none())).collect();
+        for (control, _) in self.surface.iter_mut().zip(&gone).filter(|(_, gone)| **gone) {
+            control.target = None;
+            r.say("a control of the control surface that moved nothing the project has was unlinked", 1);
+        }
+        r.cap(&mut self.surface, MAX_SURFACE, "a control past the most the control surface holds was dropped");
+        for control in self.surface.iter_mut().filter(|c| c.name.chars().count() > MAX_SURFACE_NAME) {
+            control.name = control.name.chars().take(MAX_SURFACE_NAME).collect();
+            r.say("the name of a control of the control surface was cut to the longest it can be", 1);
+        }
         // A link is a controller's, and to something the project has.
         let linked = |slot: &crate::EffectSlot| slot.plugin.kind.controller().is_some() && slot.link.as_ref().is_some_and(|target| self.can_link(target));
         let dead: Vec<bool> = self.mixer.iter().flat_map(|insert| &insert.effects).map(|slot| slot.link.is_some() && !linked(slot)).collect();
@@ -518,5 +533,24 @@ mod tests {
         // The link is part of the file, and a slot without one writes nothing of it.
         let saved = serde_json::to_string(&p).unwrap();
         assert_eq!((saved.matches(r#""link":"#).count(), serde_json::from_str::<Project>(&saved).unwrap() == p), (1, true));
+    }
+
+    #[test]
+    fn a_surface_control_keeps_its_place_when_what_it_moved_is_gone() {
+        let file = r#"{"surface": [{"kind": "slider", "name": "Air", "target": {"type": "insert-volume", "insert": 3}},
+                                   {"kind": "button", "name": "Gone", "target": {"type": "insert-volume", "insert": 999}},
+                                   {"name": "Bare"}]}"#;
+        let mut p: Project = serde_json::from_str(file).unwrap();
+        p.surface[2].name = "x".repeat(MAX_SURFACE_NAME + 5);
+        p.surface.extend(std::iter::repeat_n(crate::SurfaceControl::default(), MAX_SURFACE));
+        let said = p.sanitise();
+        assert_eq!(said.len(), 3, "{said:?}");
+        let kept: Vec<_> = p.surface.iter().take(3).map(|c| (c.kind, c.target.clone())).collect();
+        assert_eq!(
+            kept,
+            [(crate::ControlKind::Slider, Some(Target::InsertVolume { insert: 3 })), (crate::ControlKind::Button, None), (crate::ControlKind::Knob, None)]
+        );
+        assert_eq!((p.surface.len(), p.surface[2].name.chars().count()), (MAX_SURFACE, MAX_SURFACE_NAME));
+        assert_eq!(p.sanitise(), Vec::<String>::new());
     }
 }

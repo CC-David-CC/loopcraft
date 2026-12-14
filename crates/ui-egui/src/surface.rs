@@ -1,0 +1,252 @@
+//! Tools ▸ Control creator: the user's own control surface. Knobs, sliders and buttons are added
+//! from the strip along the top, laid out in a grid in the order they were added, and each one's
+//! right-click menu links it to the last tweaked parameter, unlinks, renames, changes its kind or
+//! removes it. What the surface holds is the project's (`loopcraft_engine::surface`); every change
+//! goes through a command.
+
+use egui::accesskit::Role;
+use egui::{Align2, Rect, Sense, Ui, pos2, vec2};
+use loopcraft_engine::surface::{kind_name, level, linked_name};
+use loopcraft_project::{ControlKind, SurfaceControl};
+use serde_json::json;
+
+use crate::LoopcraftApp;
+use crate::focus;
+use crate::theme::{self as t, font};
+use crate::widgets::{self, LINE};
+
+const PAD: f32 = 12.0;
+/// Controls in a row, and the room each takes.
+const COLUMNS: usize = 5;
+const CELL: egui::Vec2 = vec2(96.0, 120.0);
+/// Where the controls themselves sit in a cell, above its two lines of lettering.
+const FACE: f32 = 72.0;
+
+pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
+    if !app.session.view.control_creator {
+        return;
+    }
+    let at = workspace.min + vec2(120.0, 90.0);
+    app.session.view.control_creator = widgets::window(app, ctx, egui::Id::new("surface"), "Control creator", at, workspace, frame, body);
+}
+
+fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
+    let controls = app.session.project.surface.clone();
+    let rows = controls.len().div_ceil(COLUMNS).max(1);
+    let size = vec2(COLUMNS as f32 * CELL.x + 2.0 * (PAD + 8.0), LINE + 8.0 + rows as f32 * CELL.y + 2.0 * (PAD + 8.0));
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, egui::CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, t::RACK());
+    let panel = rect.shrink(PAD);
+    widgets::sunken(p, panel, 4.0, t::INSET());
+    let area = panel.shrink(8.0);
+    let (strip, grid) = area.split_top_bottom_at_y(area.top() + LINE);
+
+    // The strip: a button for each kind of control.
+    let mut x = strip.left();
+    for (kind, id, caption, hint) in [
+        ("knob", "surface.addKnob", "Add knob", "Add a knob to the surface: it sweeps the parameter it is linked to"),
+        ("slider", "surface.addSlider", "Add slider", "Add a slider to the surface: it sweeps the parameter it is linked to"),
+        ("button", "surface.addButton", "Add button", "Add a button to the surface: it switches the parameter it is linked to off and on"),
+    ] {
+        let button = Rect::from_min_size(pos2(x, strip.top()), vec2(84.0, LINE));
+        if widgets::text_button(app, ui, id, button, caption, false, hint) {
+            app.exec("surface.add", json!({"kind": kind}));
+        }
+        x = button.right() + 6.0;
+    }
+
+    let grid = grid.with_min_y(grid.top() + 8.0);
+    if controls.is_empty() {
+        let line = "Add a control, then right-click it to link it to the last parameter you tweaked";
+        widgets::label(ui.painter(), Rect::from_min_size(grid.min, vec2(grid.width(), LINE)), line, 12.0, t::TEXT_DIM());
+        return;
+    }
+    for (n, control) in controls.iter().enumerate() {
+        let (column, row) = ((n % COLUMNS) as f32, (n / COLUMNS) as f32);
+        let cell = Rect::from_min_size(grid.min + vec2(column * CELL.x, row * CELL.y), CELL).shrink(4.0);
+        cell_ui(app, ui, n, control, cell);
+    }
+}
+
+/// One control: its face, what it is called and what it moves, and its right-click menu.
+fn cell_ui(app: &mut LoopcraftApp, ui: &mut Ui, n: usize, control: &SurfaceControl, cell: Rect) {
+    let id = format!("surface.{n}");
+    let (face, text) = cell.split_top_bottom_at_y(cell.top() + FACE);
+    let linked = linked_name(&app.session, control);
+    let at = level(&app.session, control);
+    let hint = match &linked {
+        Some(target) => format!("{}: moves {target}. Right-click to link, rename or remove", control.name),
+        None => format!("{}: linked to nothing. Tweak a parameter, then right-click this and link it", control.name),
+    };
+    let resp = match control.kind {
+        ControlKind::Knob => {
+            let rect = Rect::from_center_size(face.center(), vec2(48.0, 48.0));
+            let moved = widgets::knob(app, ui, &id, rect, at, at, &hint);
+            let resp = ui.ctx().read_response(egui::Id::new(&id));
+            if let Some(to) = moved.filter(|_| linked.is_some()) {
+                let key = app.drag_key(&id);
+                app.exec("surface.move", json!({"control": n, "value": to, "drag": key}));
+            }
+            resp
+        }
+        ControlKind::Slider => Some(slider(app, ui, n, Rect::from_center_size(face.center(), vec2(24.0, face.height() - 8.0)), at, linked.is_some(), &hint)),
+        ControlKind::Button => {
+            let rect = Rect::from_center_size(face.center(), vec2(64.0, 30.0));
+            let on = at >= 0.5;
+            let resp = widgets::hit(app, ui, &id, rect, Sense::click(), &hint);
+            widgets::button_face(ui.painter(), rect, &resp, t::RACK_BUTTON(), on);
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, if on { "On" } else { "Off" }, font(12.0), if on { t::TEXT_DARK() } else { t::TEXT() });
+            widgets::access(app, ui, resp.id, |node| {
+                node.set_role(Role::Switch);
+                node.set_toggled(on.into());
+            });
+            if resp.clicked() && linked.is_some() {
+                app.exec("surface.move", json!({"control": n, "value": if on { 0.0 } else { 1.0 }}));
+            }
+            Some(resp)
+        }
+    };
+
+    let (name, target) = text.split_top_bottom_at_fraction(0.5);
+    let p = ui.painter();
+    p.with_clip_rect(name).text(name.center(), Align2::CENTER_CENTER, &control.name, font(12.0), t::TEXT());
+    let (moves, color) = linked.map_or(("Not linked".to_string(), t::TEXT_DIM()), |target| (target, t::ACCENT()));
+    p.with_clip_rect(target).text(target.center(), Align2::CENTER_CENTER, moves, font(10.0), color);
+
+    if let Some(resp) = resp {
+        menu(app, &resp, n, control);
+    }
+}
+
+/// The slider of control `n`, standing up: the bottom of its slot is the bottom of the parameter's range.
+fn slider(app: &mut LoopcraftApp, ui: &Ui, n: usize, rect: Rect, at: f32, linked: bool, hint: &str) -> egui::Response {
+    let id = format!("surface.{n}");
+    let resp = widgets::hit(app, ui, &id, rect, Sense::click_and_drag(), hint);
+    let p = ui.painter();
+    let travel = rect.shrink2(vec2(0.0, 6.0));
+    widgets::sunken(p, Rect::from_center_size(rect.center(), vec2(4.0, travel.height())), 2.0, t::INSET_DARK());
+    let y = travel.bottom() - travel.height() * at.clamp(0.0, 1.0);
+    p.line_segment([pos2(rect.center().x, travel.bottom()), pos2(rect.center().x, y)], t::line(if linked { t::ACCENT() } else { t::TEXT_DIM() }));
+    let cap = Rect::from_center_size(pos2(rect.center().x, y), vec2(rect.width() - 4.0, 10.0));
+    widgets::raised(p, cap, 2.0, widgets::tint(t::FADER_CAP(), 0.3 * widgets::hover(p, &resp)), false);
+    widgets::access(app, ui, resp.id, |node| focus::slider(node, at, None));
+    let new = if let Some(nudge) = app.focus.nudge(ui, &resp) {
+        Some(nudge.of(at, at))
+    } else {
+        resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()).map(|ptr| (travel.bottom() - ptr.y) / travel.height().max(1.0))
+    };
+    if let Some(to) = new.filter(|_| linked) {
+        let key = app.drag_key(&id);
+        app.exec("surface.move", json!({"control": n, "value": to.clamp(0.0, 1.0), "drag": key}));
+    }
+    resp
+}
+
+/// The right-click menu of control `n`.
+fn menu(app: &mut LoopcraftApp, resp: &egui::Response, n: usize, control: &SurfaceControl) {
+    let menu = format!("surface.{n}.menu");
+    let tweaked = app.session.controllers.last_tweaked.as_ref().map(|tweak| tweak.label.clone());
+    let mut picked: Option<(&str, serde_json::Value)> = None;
+    let mut rename = false;
+    resp.context_menu(|ui| {
+        let link = tweaked.as_ref().map_or_else(|| "Link to last tweaked parameter".to_string(), |label| format!("Link to {label}"));
+        if widgets::menu_item(app, ui, &menu, "link", &link, tweaked.is_some()) {
+            picked = Some(("surface.link", json!({"control": n})));
+        }
+        if widgets::menu_item(app, ui, &menu, "unlink", "Unlink", control.target.is_some()) {
+            picked = Some(("surface.unlink", json!({"control": n})));
+        }
+        ui.separator();
+        rename = widgets::menu_item(app, ui, &menu, "rename", "Rename…", true);
+        for (kind, item) in [("knob", ControlKind::Knob), ("slider", ControlKind::Slider), ("button", ControlKind::Button)] {
+            let label = format!("Make it a {}", kind_name(item).to_lowercase());
+            if widgets::menu_item(app, ui, &menu, kind, &label, control.kind != item) {
+                picked = Some(("surface.set", json!({"control": n, "kind": kind})));
+            }
+        }
+        ui.separator();
+        if widgets::menu_item(app, ui, &menu, "remove", "Remove", true) {
+            picked = Some(("surface.remove", json!({"control": n})));
+        }
+    });
+    if rename {
+        app.ask("Rename control", &control.name, "surface.set", json!({"control": n}));
+    }
+    if let Some((command, params)) = picked {
+        app.exec(command, params);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use loopcraft_engine::Session;
+    use loopcraft_project::Target;
+
+    use super::*;
+
+    type Harness<'a> = egui_kittest::Harness<'a, LoopcraftApp>;
+
+    fn place(h: &Harness<'_>, id: &str) -> Rect {
+        h.state().widgets.iter().rev().find(|(w, _)| w == id).unwrap_or_else(|| panic!("no control '{id}' on screen")).1
+    }
+
+    /// A click that is whole within one frame: the harness's frames are long, and a slow press is no click.
+    fn click(h: &mut Harness<'_>, id: &str, button: egui::PointerButton) {
+        let at = place(h, id).center();
+        h.event(egui::Event::PointerMoved(at));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE });
+        }
+        h.run_steps(3);
+    }
+
+    #[test]
+    fn controls_are_built_linked_and_moved_in_the_window() {
+        let mut session = Session::default();
+        session.view.browser = false;
+        let mut h = Harness::builder().with_size(vec2(1400.0, 860.0)).build_eframe(|_| LoopcraftApp::new(session));
+        h.run_steps(3);
+        h.state_mut().invoke("tools.controlCreator");
+        h.run_steps(3);
+
+        // Added from the strip, one of each kind.
+        for id in ["surface.addKnob", "surface.addSlider", "surface.addButton"] {
+            click(&mut h, id, egui::PointerButton::Primary);
+        }
+        let kinds: Vec<_> = h.state().session.project.surface.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, [ControlKind::Knob, ControlKind::Slider, ControlKind::Button]);
+
+        // Unlinked, a slider moves nothing and says nothing went wrong.
+        click(&mut h, "surface.1", egui::PointerButton::Primary);
+        assert!(h.state().status.is_empty(), "{}", h.state().status);
+
+        // Its menu links it to the last tweaked parameter; a click in its slot moves that.
+        h.state_mut().exec("mixer.set", json!({"insert": 4, "volume": 0.2}));
+        h.run_steps(2);
+        click(&mut h, "surface.1", egui::PointerButton::Secondary);
+        click(&mut h, "surface.1.menu.link", egui::PointerButton::Primary);
+        assert_eq!(h.state().session.project.surface[1].target, Some(Target::InsertVolume { insert: 4 }));
+        let slot = place(&h, "surface.1");
+        h.event(egui::Event::PointerMoved(slot.center_top() + vec2(0.0, 2.0)));
+        for pressed in [true, false] {
+            let pos = slot.center_top() + vec2(0.0, 2.0);
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        }
+        h.run_steps(3);
+        assert!(h.state().session.project.mixer[4].volume > 1.0, "near the top of the slot: above unity");
+
+        // A button switches what it is linked to.
+        h.state_mut().exec("surface.link", json!({"control": 2, "target": {"type": "channel-volume", "channel": 1}}));
+        h.run_steps(2);
+        click(&mut h, "surface.2", egui::PointerButton::Primary);
+        let volume = h.state().session.project.channels[0].volume;
+        click(&mut h, "surface.2", egui::PointerButton::Primary);
+        assert_eq!((volume, h.state().session.project.channels[0].volume), (0.0, 1.0));
+
+        // Removed from its menu.
+        click(&mut h, "surface.0", egui::PointerButton::Secondary);
+        click(&mut h, "surface.0.menu.remove", egui::PointerButton::Primary);
+        assert_eq!(h.state().session.project.surface.len(), 2);
+    }
+}

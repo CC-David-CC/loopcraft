@@ -47,6 +47,7 @@ mod recording;
 mod rig;
 mod scripts;
 mod settings;
+mod surface;
 mod tempolane;
 #[cfg(test)]
 mod tests_agent;
@@ -2820,6 +2821,7 @@ impl LoopcraftApp {
         pickers::show(self, &ctx, ws, frame);
         workspace::show(self, &ctx, ws, frame);
         controllers::show(self, &ctx, ws, frame);
+        surface::show(self, &ctx, ws, frame);
         composer::show(self, &ctx, ws, frame);
         pianotools::show(self, &ctx, ws, frame);
         audioedit::show(self, &ctx, ws, frame);

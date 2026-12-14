@@ -197,10 +197,11 @@ fn the_menus_the_pattern_picker_and_long_lists_are_reached_by_id() {
 fn escape_closes_the_window_in_front_and_enter_is_its_primary_button() {
     let mut rig = rig(bare());
     // Each tool window, opened as its menu item opens it, alone: Escape closes it.
-    let closed: [(&str, fn(&loopcraft_engine::View) -> bool); 9] = [
+    let closed: [(&str, fn(&loopcraft_engine::View) -> bool); 10] = [
         ("view.performanceMonitor", |v| !v.tools.performance),
         ("options.log", |v| !v.tools.log),
         ("view.remoteControl", |v| !v.remote_control),
+        ("tools.controlCreator", |v| !v.control_creator),
         ("tools.chordProgression", |v| v.composer.chords.is_none()),
         ("tools.riffMachine", |v| v.composer.riff.is_none()),
         ("options.files", |v| v.workspace.is_none()),
