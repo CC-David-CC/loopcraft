@@ -4,7 +4,10 @@
 //! [`ControlRequest`]s (commands, state inspection, synthetic pointer and keyboard input).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
 
 use egui::{Align2, Rect, Sense, pos2, vec2};
 use loopcraft_engine::views::{self, Layout, Snap};
@@ -70,6 +73,61 @@ pub struct ControlRequest {
     pub method: String,
     pub params: Value,
     pub reply: Sender<Value>,
+    /// Set by whichever comes first: the app taking the request on, or its requester giving up
+    /// on it (see [`ask`]). A request given up on is never carried out.
+    taken: Arc<AtomicBool>,
+}
+
+impl ControlRequest {
+    pub fn new(method: impl Into<String>, params: Value, reply: Sender<Value>) -> Self {
+        ControlRequest { method: method.into(), params, reply, taken: Arc::default() }
+    }
+
+    /// The app takes the request on: false when its requester gave up on it first.
+    pub(crate) fn take(&self) -> bool {
+        !self.taken.swap(true, Ordering::AcqRel)
+    }
+}
+
+/// How long a request waits for a frame to take it on. The app answers once a frame, and a frame
+/// comes within a few milliseconds of being asked for, unless the window isn't being drawn.
+pub const UNDRAWN_AFTER: Duration = Duration::from_secs(2);
+
+/// How long a request the app has taken on may take to answer.
+pub const ANSWER_WITHIN: Duration = Duration::from_secs(30);
+
+/// What a requester hears when no frame took its request on in time.
+pub const UNDRAWN: &str = "the window isn't being drawn (it is minimised or hidden, or the screen is off or locked), so LoopCraft can't answer until it's visible; the request was not carried out";
+
+/// Sends one request to the app and waits for its reply, for a control channel on another thread
+/// than the app's. `wake` asks the app for a frame. A request no frame takes on within
+/// [`UNDRAWN_AFTER`] is given up on, and the reply says why ([`UNDRAWN`]): a window nobody can
+/// see is not drawn on every system (a Wayland compositor sends it no frames), and the app answers
+/// in its frames. One that was taken on is waited for up to [`ANSWER_WITHIN`].
+pub fn ask(requests: &Sender<ControlRequest>, method: &str, params: Value, wake: impl Fn()) -> Value {
+    ask_within(requests, method, params, wake, UNDRAWN_AFTER, ANSWER_WITHIN)
+}
+
+fn ask_within(requests: &Sender<ControlRequest>, method: &str, params: Value, wake: impl Fn(), undrawn: Duration, within: Duration) -> Value {
+    let failed = |error: &str| json!({"ok": false, "error": error});
+    let (reply, replies) = std::sync::mpsc::channel();
+    let request = ControlRequest::new(method, params, reply);
+    let taken = request.taken.clone();
+    if requests.send(request).is_err() {
+        return failed("the app is shutting down");
+    }
+    wake();
+    let unanswered = || failed(&format!("the app did not answer within {} s", within.as_secs()));
+    match replies.recv_timeout(undrawn) {
+        Ok(reply) => return reply,
+        Err(RecvTimeoutError::Disconnected) => return unanswered(),
+        Err(RecvTimeoutError::Timeout) => {}
+    }
+    // No frame took it on: it is withdrawn, unless one does so just now.
+    if !taken.swap(true, Ordering::AcqRel) {
+        return failed(UNDRAWN);
+    }
+    replies.recv_timeout(within.saturating_sub(undrawn)).unwrap_or_else(|_| unanswered())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

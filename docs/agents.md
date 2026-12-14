@@ -285,6 +285,13 @@ answers `{"id": 1, "ok": true, "result": …}`. The methods are documented at th
 [`crates/ui-egui/src/control.rs`](../crates/ui-egui/src/control.rs). `loopcraft-cli control <port>
 <method> [params]` sends one request.
 
+Requests are answered in the app's frames. Some systems draw no frames for a window nobody can see
+(minimised or hidden, or the screen off or locked: a Wayland compositor stops asking for them), and
+then a request fails after two seconds with `"the window isn't being drawn …; the request was not
+carried out"`. It is never carried out later. Make the window visible and send it again. A request
+that was taken on may take up to 30 s to answer. The headless MCP server (`loopcraft-cli mcp`
+without `--bridge`) has no window and is not affected.
+
 - `ui.click` takes `"double": true` for a double-click: a fader goes to 0 dB, a knob to its default,
   a mixer strip's head, a playlist track's name and a time marker ask for a name, an automation
   clip opens in its editor, a note opens its properties, the title bar maximises the window.

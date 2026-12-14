@@ -1617,7 +1617,7 @@ mod tests {
         // A control request, then the frames its pointer events take to play back.
         let mut send = |method: &str, params: Value| {
             let (reply, replies) = std::sync::mpsc::channel();
-            tx.send(ControlRequest { method: method.into(), params, reply }).unwrap();
+            tx.send(ControlRequest::new(method, params, reply)).unwrap();
             for _ in 0..24 {
                 for event in h.state_mut().take_synthetic_input() {
                     h.event(event);
@@ -1694,7 +1694,7 @@ mod tests {
         // A control request and the frames its pointer events take; then the clips, and where a control is.
         let mut send = |method: &str, params: Value, id: &str| {
             let (reply, replies) = std::sync::mpsc::channel();
-            tx.send(ControlRequest { method: method.into(), params, reply }).unwrap();
+            tx.send(ControlRequest::new(method, params, reply)).unwrap();
             for _ in 0..24 {
                 // (A frame's events together: the two clicks of a double-click stay close.)
                 let events = h.state_mut().take_synthetic_input();

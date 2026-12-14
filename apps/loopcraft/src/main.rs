@@ -80,19 +80,10 @@ fn serve_connection(stream: TcpStream, requests: Sender<ControlRequest>, ctx: eg
         }
         let reply = match serde_json::from_str::<Value>(&line) {
             Ok(message) => {
-                let (tx, rx) = mpsc::channel();
-                let request = ControlRequest {
-                    method: message["method"].as_str().unwrap_or_default().to_string(),
-                    params: message.get("params").cloned().unwrap_or(json!({})),
-                    reply: tx,
-                };
-                let answered = requests.send(request).is_ok();
-                ctx.request_repaint();
-                let mut reply = if answered {
-                    rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap_or_else(|_| json!({"ok": false, "error": "the app did not answer within 30 s"}))
-                } else {
-                    json!({"ok": false, "error": "the app is shutting down"})
-                };
+                let method = message["method"].as_str().unwrap_or_default();
+                let params = message.get("params").cloned().unwrap_or(json!({}));
+                // Fails fast, with the reason, while the window isn't being drawn.
+                let mut reply = loopcraft_ui_egui::ask(&requests, method, params, || ctx.request_repaint());
                 reply["id"] = message.get("id").cloned().unwrap_or(Value::Null);
                 reply
             }
