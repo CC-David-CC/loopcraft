@@ -2,7 +2,7 @@
 
 use super::channel::{Event, MAX_EVENTS, Played, Tone, cuts, expand, start};
 use super::*;
-use loopcraft_project::{Channel, ChannelSettings, Note, Plugin, PluginKind, STEP, drum};
+use loopcraft_project::{Channel, ChannelSettings, Note, Plugin, PluginKind, STEP, drum, sampler as sm};
 
 const SR: u32 = 24000;
 
@@ -642,6 +642,53 @@ fn legato_notes_after_a_voice_that_ran_out_take_over_the_one_that_started_in_its
     let (e5, g5) = (hz_of(&heard[0], 0.27, 0.36), hz_of(&heard[0], 0.39, 0.4));
     assert!(e5 > 0.0 && g5 > e5, "{e5} {g5}");
     assert!(heard[0][(0.44 * f64::from(SR)) as usize..].iter().all(|s| *s == 0.0), "one sample's length from E5, nothing");
+}
+
+/// Renders `p` with `bank` for `secs` in blocks of 24000, 1000 and 250 frames, and asserts all
+/// three play the same left channel.
+fn same_in_any_blocks(p: &Project, bank: &Arc<SampleBank>, secs: f64) -> Vec<f32> {
+    let heard = [24000, 1000, 250].map(|frames| {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), SR as f32);
+        r.play();
+        live(&mut r, frames, secs).channels.swap_remove(0)
+    });
+    for (n, other) in heard.iter().enumerate().skip(1) {
+        let far = heard[0].iter().zip(other).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(far < 1e-4, "blocks #{n}: {far}");
+    }
+    heard[0].clone()
+}
+
+#[test]
+fn a_legato_note_in_the_amp_delay_of_a_voice_started_in_place_of_one_that_ran_out_starts_its_own() {
+    // A tenth of a second of sample a tenth of a second into its note; E5 at 0.25 s, legato,
+    // after the sample has run out: E5 starts a voice of its own, sounding from 0.35 s. G5 at
+    // 0.3 s comes before that voice sounds, so starts one of its own too, from 0.4 s.
+    let (mut p, bank) = short_sample(SR / 10, 50.0, vec![at(0, 4, 60), at(2, 2, 64), Note { start: 58, len: 24, ..at(0, 1, 67) }]);
+    if let Some(ch) = p.channels.first_mut() {
+        ch.plugin.set(sm::ENV_DELAY, 0.1);
+    }
+    let heard = same_in_any_blocks(&p, &bank, 0.6);
+    // E5's sample has ended by 0.45 s; G5's sounds on.
+    let g5 = energy(&AudioBuffer { sample_rate: SR, channels: vec![heard] }, 0.46, 0.5);
+    assert!(g5 > 0.0, "{g5}");
+}
+
+#[test]
+fn a_cut_meant_for_a_voice_that_ran_out_cuts_the_one_started_in_its_place() {
+    // A fifth of a second of sample under a note held half a second; E5 at 0.25 s, legato,
+    // after it has run out, starts a voice of its own. A silent channel cuts the group off at
+    // 0.37 s, before that sample ends (by 0.41 s): E5 is cut off there, whatever the size of
+    // the blocks.
+    let (p, bank) = short_sample(SR / 5, 50.0, vec![]);
+    let mut sampled = p.channels.into_iter().next().unwrap_or_default();
+    assert!(sampled.settings.set("cut_by", 1.0));
+    let cutter = Channel { volume: 0.0, ..tone(&[("cut", 1.0)]) };
+    let p = project(vec![(sampled, vec![at(0, 4, 60), at(2, 2, 64)]), (cutter, vec![Note { start: 71, ..at(0, 1, 60) }])]);
+    let heard = same_in_any_blocks(&p, &bank, 0.5);
+    let x = AudioBuffer { sample_rate: SR, channels: vec![heard] };
+    let (before, after) = (energy(&x, 0.3, 0.36), energy(&x, 0.38, 0.5));
+    assert!(before > 0.0 && after == 0.0, "{before} {after}");
 }
 
 /// [`hz`] of a left channel at [`SR`].

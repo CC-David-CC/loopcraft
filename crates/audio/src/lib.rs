@@ -305,7 +305,8 @@ struct Handoff {
 
 /// A legato note as it would start on a voice of its own ([`Renderer::start`]): the note, the
 /// [`Channel::id`] of its channel, its gate in frames, the step it plays, its seed and the
-/// [`Gate::seq`] of its gate.
+/// [`Gate::seq`] of its gate, and the frame of the renderer's clock a note of another channel
+/// cuts the voice off at (`u64::MAX` for none), which cuts off one it starts too.
 #[derive(Clone, Copy)]
 struct Again {
     event: Event,
@@ -314,6 +315,15 @@ struct Again {
     played: Option<(usize, u8)>,
     seed: u32,
     cue: u64,
+    cut: u64,
+}
+
+/// Notes on the legato notes waiting to take voice `voice` over that it is cut off at `frame`
+/// of the renderer's clock, so that a voice one of them starts in its place is cut off there too.
+fn cut_taken(handoffs: &mut [Handoff], voice: u64, frame: u64) {
+    for again in handoffs.iter_mut().filter(|h| h.voice == voice).filter_map(|h| h.note.as_mut()) {
+        again.cut = again.cut.min(frame);
+    }
 }
 
 /// What a channel last played, for a portamento note ([`loopcraft_project::Note::porta`]) to glide
@@ -1352,8 +1362,11 @@ impl Renderer {
             voice_gate(&mut self.gates, v);
             // Its glide and filter wait for its frame, after those due by then: of two at one frame the later wins.
             let glide = Some((f32::from(e.key) + e.fine, frames));
-            // Should the voice end before then, the note starts one of its own there.
-            let again = Again { event: *e, channel: ch.id, gate, played, seed, cue: self.gate_seq };
+            // Should the voice end before then, the note starts one of its own there, cut off
+            // where a note of another channel already cuts this one off ([`cut_taken`] for those after).
+            let cut = v.cut_at();
+            let cut = if cut.is_finite() { self.elapsed + cut as u64 } else { u64::MAX };
+            let again = Again { event: *e, channel: ch.id, gate, played, seed, cue: self.gate_seq, cut };
             let handoff = Handoff { voice: v.id, at: self.elapsed + at as u64, shift: Some((e.cutoff, e.resonance)), glide, note: Some(again) };
             queue_handoff(&mut self.handoffs, MAX_HANDOFFS, handoff);
             return;
@@ -1361,10 +1374,12 @@ impl Renderer {
         // A waiting note that cuts this one off does so when its time comes. What is cut off is
         // let go for the Envelope Controllers there too.
         let mut cut = None;
+        let frame = self.elapsed + at as u64;
         for v in &mut self.voices {
             if v.delay < at && channel::cuts(channels, e.channel, v.channel) {
                 v.choke(at);
                 cut_gate(&mut self.gates, v);
+                cut_taken(&mut self.handoffs, v.id, frame);
             } else if v.delay > at && channel::cuts(channels, v.channel, e.channel) {
                 cut = Some(cut.map_or(v.delay, |c: usize| c.min(v.delay)));
             }
@@ -1374,6 +1389,7 @@ impl Renderer {
         for v in self.voices.iter_mut().filter(held).take(if max > 0 { over } else { 0 }) {
             v.choke(at);
             cut_gate(&mut self.gates, v);
+            cut_taken(&mut self.handoffs, v.id, frame);
         }
         self.voice_note(channels, e, at, (gate, played, seed, self.gate_seq), cut);
     }
@@ -1894,15 +1910,26 @@ impl Renderer {
             // (A rack edit may have moved the channel since.)
             let Some(channel) = channels.iter().position(|ch| ch.id == again.channel) else { continue };
             let e = Event { channel, ..again.event };
-            if self.voice_note(channels, &e, h.at.saturating_sub(clock) as usize, (again.gate, again.played, again.seed, again.cue), None) {
+            // A note of another channel that was to cut the ended voice off cuts this one off.
+            let cut = (again.cut != u64::MAX).then(|| again.cut.saturating_sub(clock) as usize);
+            if self.voice_note(channels, &e, h.at.saturating_sub(clock) as usize, (again.gate, again.played, again.seed, again.cue), cut) {
                 let last = self.voices.len().saturating_sub(1);
                 self.onset(channels, last, h.at);
                 let Some(v) = self.voices.last_mut() else { continue };
                 v.late = true;
                 // What was to take the ended voice over later takes this one over, held as long
-                // as each legato note says, as it was to hold the other.
+                // as each legato note says, as it was to hold the other: each as long as this
+                // one sounds and is held at its frame. A legato note it is not (still in its amp
+                // delay, or let go) starts a voice of its own there, and what comes after it
+                // takes that one over.
                 let mut moved = false;
                 for later in self.handoffs.iter_mut().skip(i + 1).filter(|later| later.voice == h.voice) {
+                    if !v.held_at(later.at.saturating_sub(clock) as usize) {
+                        if later.note.is_some() {
+                            break;
+                        }
+                        continue;
+                    }
                     later.voice = v.id;
                     if let Some(next) = later.note {
                         v.cue = next.cue;
