@@ -26,6 +26,9 @@ pub struct Played {
     pub len: f64,
     /// What a random arpeggio is drawn from: the same note makes the same arpeggio every time.
     pub seed: u32,
+    /// A portamento note: it glides in from the pitch its channel played before it
+    /// ([`loopcraft_project::Note::porta`]).
+    pub porta: bool,
 }
 
 /// A key of the chord an arpeggio runs over, with the filter shifts of the note written on it.
@@ -64,6 +67,8 @@ pub struct Event {
     pub cutoff: f32,
     pub resonance: f32,
     pub len: f64,
+    /// It glides in from the pitch its channel played before it ([`Played::porta`]).
+    pub porta: bool,
 }
 
 /// Where a note written at `start` plays on its channel, in ticks: late by the channel's share of
@@ -158,6 +163,7 @@ fn own(ch: &Channel, channel: usize, note: &Played, chord: &[Tone], out: &mut Ve
                 cutoff,
                 resonance,
                 len,
+                porta: note.porta,
             });
         }
     };

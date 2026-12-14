@@ -295,6 +295,40 @@ struct Handoff {
     at: u64,
     shift: (f32, f32),
 }
+/// What a channel last played, for a portamento note ([`loopcraft_project::Note::porta`]) to glide
+/// in from: the channel's [`Channel::id`], the frame of the renderer's clock its last notes
+/// started at, the pitch of the last of them and that of the last note before that frame (NaN
+/// for none). The notes of a chord all glide in from the note before the chord.
+#[derive(Clone, Copy)]
+struct Struck {
+    channel: u32,
+    frame: u64,
+    pitch: f32,
+    before: f32,
+}
+
+/// The most channels whose last pitch is remembered ([`Struck`]); past that, the one that
+/// started playing longest ago is forgotten.
+const MAX_STRUCK: usize = 256;
+
+/// Notes in `struck` that channel `channel` plays `pitch` (semitones, MIDI key and fine) from
+/// frame `frame` of the renderer's clock, and answers the pitch a portamento note glides in from
+/// there (NaN for none). Nothing is allocated while `struck` has room for [`MAX_STRUCK`].
+fn strike(struck: &mut Vec<Struck>, channel: u32, frame: u64, pitch: f32) -> f32 {
+    if let Some(s) = struck.iter_mut().find(|s| s.channel == channel) {
+        if s.frame != frame {
+            (s.frame, s.before) = (frame, s.pitch);
+        }
+        s.pitch = pitch;
+        return s.before;
+    }
+    if struck.len() >= MAX_STRUCK && !struck.is_empty() {
+        struck.remove(0);
+    }
+    struck.push(Struck { channel, frame, pitch, before: f32::NAN });
+    f32::NAN
+}
+
 /// The most metronome clicks room is kept for: more than sound together at any tempo and block.
 const MAX_CLICKS: usize = 64;
 /// The points of [`Renderer::scope`].
@@ -438,6 +472,8 @@ pub struct Renderer {
     /// The frames rendered so far: the clock a gate's start ([`Gate::on`], from the block's start)
     /// is read on when an Envelope Controller asks whether it heard that note start ([`Envelope::listen`]).
     clock: f64,
+    /// What each channel last played, for portamento notes to glide in from ([`Struck`]).
+    struck: Vec<Struck>,
 }
 
 /// A note as an Envelope Controller hears it: the id of the channel that plays it (which stays
@@ -592,6 +628,7 @@ impl Renderer {
             gate_seq: 0,
             enveloping: false,
             clock: 0.0,
+            struck: Vec::with_capacity(MAX_STRUCK),
         };
         // As for any project it is given later: its effect chains and scratch are made here.
         let staged = renderer.basis().stage(project);
@@ -814,7 +851,7 @@ impl Renderer {
     pub fn note_on(&mut self, channel: usize, key: u8, vel: f32) {
         let (project, tps) = (self.project.clone(), self.ticks_per_sample(self.block_tempo()));
         self.chord.clear();
-        let note = Played { key, vel, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, len: f64::INFINITY, seed: u32::from(key) };
+        let note = Played { key, vel, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, len: f64::INFINITY, seed: u32::from(key), porta: false };
         self.play_note(&project.channels, channel, &note, 0, tps, Some((channel, key)));
     }
 
@@ -1125,6 +1162,7 @@ impl Renderer {
             resonance: n.resonance,
             len: f64::from(n.len.max(1)),
             seed: n.start.wrapping_mul(131).wrapping_add(id),
+            porta: n.porta,
         };
         self.play_note(channels, channel, &note, at, tps, None);
     }
@@ -1159,7 +1197,9 @@ impl Renderer {
     /// Starts the voice of `e` at block frame `at`, held for `gate` frames, and ends what it cuts
     /// off: on a mono channel the note before it (which, still held and with portamento set,
     /// glides to the new key instead), the notes of the channels its cut group cuts, and the
-    /// oldest held note of a channel at its polyphony limit.
+    /// oldest held note of a channel at its polyphony limit. A portamento note (`e.porta`) that
+    /// starts a voice of its own starts at the pitch its channel played before it ([`Struck`])
+    /// and glides to its own over the channel's porta time.
     /// shortcut: a voice holds one glide, so of several legato notes scheduled at once (echoes
     /// longer than their spacing) only the last one's is heard.
     /// Keeps `new` for the Envelope Controllers, as many of a kind (built-in instruments' notes,
@@ -1231,12 +1271,15 @@ impl Renderer {
         }
         self.keep_gate(new);
         let s = &ch.settings;
+        let frames = f64::from(s.porta()) / 1000.0 * f64::from(self.sample_rate);
+        // A portamento note starts where the channel's note before it was, and glides to its own pitch.
+        let before = strike(&mut self.struck, ch.id, self.elapsed + at as u64, f32::from(e.key) + e.fine);
+        let glide_in = Some(before).filter(|from| e.porta && from.is_finite() && s.porta() > 0.0);
         let held = |v: &&mut Voice| v.channel == e.channel && v.held_at(at);
         if s.mono()
             && s.porta() > 0.0
             && let Some(v) = self.voices.iter_mut().rfind(held)
         {
-            let frames = f64::from(s.porta()) / 1000.0 * f64::from(self.sample_rate);
             // The voice is the new note's from here: the note it played ends where this one starts.
             if let Some(g) = self.gates.iter_mut().find(|g| !g.hosted && v.cue != 0 && g.seq == v.cue) {
                 g.cut = g.cut.min((at as f64).max(g.on));
@@ -1270,8 +1313,13 @@ impl Renderer {
         }
         let cue = self.gate_seq;
         if let Some(v) = self.spawn(channels, e.channel, e.key, e.vel, e.pan, at, gate, 0.0, None) {
-            if e.fine != 0.0 {
-                v.tune(e.fine);
+            match glide_in {
+                Some(from) => {
+                    v.tune(from - f32::from(e.key));
+                    v.glide(at, e.fine, frames);
+                }
+                None if e.fine != 0.0 => v.tune(e.fine),
+                None => {}
             }
             if (e.cutoff, e.resonance) != (0.0, 0.0) {
                 v.shift_filter(ch, e.cutoff, e.resonance);

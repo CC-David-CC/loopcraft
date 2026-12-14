@@ -476,7 +476,8 @@ impl Renderer {
             + self.gates.capacity()
             + self.handoffs.capacity()
             + self.waiting.capacity()
-            + self.later.capacity();
+            + self.later.capacity()
+            + self.struck.capacity();
         scratch + notes + self.fx.capacity() + self.peaks.capacity() + self.scope.capacity()
     }
 

@@ -19,7 +19,7 @@ fn channel(set: &[(&str, f32)]) -> Channel {
 }
 
 fn note(key: u8, len: f64) -> Played {
-    Played { key, vel: 0.8, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, len, seed: 7 }
+    Played { key, vel: 0.8, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, len, seed: 7, porta: false }
 }
 
 fn expanded(channels: &[Channel], note: &Played, chord: &[u8]) -> Vec<Event> {
@@ -42,10 +42,10 @@ fn keys(set: &[(&str, f32)], note: &Played, chord: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_plain_channel_plays_the_note_as_written() {
-    let played = Played { key: 62, vel: 0.5, pan: -0.25, fine: 0.3, cutoff: -0.5, resonance: 0.25, len: 48.0, seed: 0 };
+    let played = Played { key: 62, vel: 0.5, pan: -0.25, fine: 0.3, cutoff: -0.5, resonance: 0.25, len: 48.0, seed: 0, porta: false };
     assert_eq!(
         expanded(&[channel(&[])], &played, &[]),
-        [Event { channel: 0, at: 0.0, key: 62, vel: 0.5, pan: -0.25, fine: 0.3, cutoff: -0.5, resonance: 0.25, len: 48.0 }]
+        [Event { channel: 0, at: 0.0, key: 62, vel: 0.5, pan: -0.25, fine: 0.3, cutoff: -0.5, resonance: 0.25, len: 48.0, porta: false }]
     );
     assert!(expanded(&[], &played, &[]).is_empty(), "a channel that is not there plays nothing");
 }
@@ -301,6 +301,43 @@ fn a_mono_channel_plays_one_note_and_glides_with_portamento() {
     // Notes that do not overlap start afresh, portamento or not.
     let apart = render(&project(vec![(tone(&[("mono", 1.0), ("porta", 250.0)]), vec![at(0, 2, 57), at(4, 4, 69)])]));
     assert!(near(hz(&apart, 0.52, 0.7), 69), "{}", hz(&apart, 0.52, 0.7));
+}
+
+#[test]
+fn a_portamento_note_glides_in_from_the_note_before_it_over_the_porta_time() {
+    // A3 for a step and a half; A4 starts on the second beat, after A3 has let go, flagged or not.
+    let play = |set: &[(&str, f32)], porta: bool| render(&project(vec![(tone(set), vec![at(0, 2, 57), Note { porta, ..at(4, 8, 69) }])]));
+    let (plain, flagged) = (play(&[("porta", 250.0)], false), play(&[("porta", 250.0)], true));
+    assert!(near(hz(&plain, 0.52, 0.7), 69), "unflagged it starts at its key: {}", hz(&plain, 0.52, 0.7));
+    let rising = [hz(&flagged, 0.5, 0.6), hz(&flagged, 0.62, 0.72)];
+    assert!(225.0 < rising[0] && rising[0] < rising[1] && rising[1] < 435.0, "flagged it glides up from A3: {rising:?}");
+    assert!(near(hz(&flagged, 0.8, 1.4), 69), "and arrives at its key in the porta time: {}", hz(&flagged, 0.8, 1.4));
+    assert_eq!(plain.channels[0][..11900], flagged.channels[0][..11900], "the note before it is untouched");
+    // Without a porta time there is nothing to glide over; a flagged note with no note before it starts at its key.
+    assert_eq!(play(&[], true), play(&[], false));
+    let alone = render(&project(vec![(tone(&[("porta", 250.0)]), vec![Note { porta: true, ..at(4, 8, 69) }])]));
+    assert!(near(hz(&alone, 0.52, 0.7), 69), "{}", hz(&alone, 0.52, 0.7));
+    // Its own fine pitch is where it glides to; another channel's notes are not the one before it.
+    let fine = render(&project(vec![(tone(&[("porta", 250.0)]), vec![at(0, 2, 57), Note { porta: true, fine: 100.0, ..at(4, 8, 68) }])]));
+    assert!(near(hz(&fine, 0.8, 1.4), 69), "{}", hz(&fine, 0.8, 1.4));
+    let apart = render(&project(vec![(tone(&[]), vec![at(0, 2, 57)]), (tone(&[("porta", 250.0)]), vec![Note { porta: true, ..at(4, 8, 69) }])]));
+    assert!(near(hz(&apart, 0.52, 0.7), 69), "{}", hz(&apart, 0.52, 0.7));
+}
+
+#[test]
+fn what_a_channel_played_last_is_remembered_by_channel_and_by_chord() {
+    let mut struck = Vec::with_capacity(MAX_STRUCK);
+    assert!(strike(&mut struck, 7, 0, 57.0).is_nan(), "nothing before the first note");
+    assert_eq!(strike(&mut struck, 7, 100, 60.0), 57.0);
+    assert_eq!(strike(&mut struck, 7, 100, 64.0), 57.0, "a tone of the same chord");
+    assert_eq!(strike(&mut struck, 7, 200, 69.0), 64.0, "the last tone of the chord before");
+    assert!(strike(&mut struck, 8, 200, 40.0).is_nan(), "each channel its own");
+    // Past the room kept, the channel remembered longest is forgotten and nothing grows.
+    for id in 100..100 + MAX_STRUCK as u32 {
+        strike(&mut struck, id, 300, 50.0);
+    }
+    assert_eq!((struck.len(), struck.capacity()), (MAX_STRUCK, MAX_STRUCK));
+    assert!(strike(&mut struck, 7, 400, 50.0).is_nan());
 }
 
 #[test]
