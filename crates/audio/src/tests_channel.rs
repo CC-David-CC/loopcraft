@@ -525,20 +525,89 @@ fn a_plucked_string_glides_in_from_the_whole_keyboard_away_at_a_bounded_cost() {
 }
 
 #[test]
-fn a_legato_note_its_voice_never_reaches_is_never_glided_from() {
-    // A tenth of a second of sample, its note held a step and a half: the voice has ended when C6
-    // takes it over at 0.25 s, so C5 is the last the channel played. All in one block.
-    let mut bank = SampleBank::new();
-    bank.insert("short".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![(0..SR / 10).map(|i| (i as f32 * 0.1).sin() * 0.5).collect()] }));
-    let mut sampler = Plugin::new(PluginKind::Sampler);
-    sampler.sample = "short".into();
-    let channel = Channel { plugin: sampler, volume: 1.0, ..channel(&[("mono", 1.0), ("porta", 250.0)]) };
-    let p = project(vec![(channel, vec![at(0, 3, 60), at(2, 2, 72)])]);
-    let id = p.channels[0].id;
-    let mut r = Renderer::new(Arc::new(p), Arc::new(bank), SR as f32);
+fn a_plucked_string_under_its_lowest_pitch_glides_in_from_the_pitch_heard_before_it() {
+    // C7, then a flagged C-1 at 0.25 s: the string has no length for C-1 and is tuned to its
+    // lowest pitch, but it starts at C7 all the same. Its pitch is how far round its loop the
+    // string goes in a frame.
+    let mut plucked = tone(&[("porta", 2000.0)]);
+    plucked.plugin = Plugin::new(PluginKind::Pluck);
+    let p = project(vec![(plucked, vec![at(0, 1, 96), Note { porta: true, ..at(2, 8, 0) }])]);
+    let mut r = Renderer::new(Arc::new(p), bank(), SR as f32);
     r.play();
-    live(&mut r, 12000, 0.5);
-    assert_eq!(glided_from(&r.struck, id, u64::MAX), 60.0);
+    live(&mut r, 100, 0.25);
+    let heard = live(&mut r, 1, 0.002);
+    let string = |r: &Renderer| r.voices.iter().find(|v| v.key == 0).and_then(|v| v.string());
+    let mut went = 0.0;
+    for _ in 0..10 {
+        let before = string(&r).unwrap();
+        r.render(&mut [0.0; 2]);
+        went += (string(&r).unwrap().0 - before.0).rem_euclid(before.1);
+    }
+    let start = went / 10.0 * SR as f32 / string(&r).unwrap().2;
+    assert!((start / loopcraft_dsp::note_hz(96.0) - 1.0).abs() < 0.01, "at C7: {start} Hz");
+    assert!(heard.channels[0].iter().any(|s| *s != 0.0), "and heard");
+}
+
+#[test]
+fn a_block_crowded_with_onsets_and_slides_sounds_as_small_blocks_of_it_do() {
+    // Sixteen channels, each with a held note, four flagged notes and ninety-six slides, a tick
+    // or two apart within half a second, and sixteen held notes nothing takes over: dozens of
+    // onsets and over a thousand slides of their voices in one block of 12000 frames, or a few
+    // in each of 48 blocks of 250.
+    let notes = |c: u32| {
+        let flagged = (0..4).map(move |k| Note { porta: true, start: 1 + 4 * c + 64 * k, ..at(0, 16, 55 + k as u8) });
+        let slides = (0..96).map(move |n| Note { start: 2 + c % 4 + n, len: 1, slide: true, ..at(0, 1, 50 + (n % 5) as u8) });
+        [at(0, 16, 48)].into_iter().chain(flagged).chain(slides).collect()
+    };
+    let held = (0..16).map(|_| (tone(&[]), vec![at(0, 16, 60)]));
+    let p = project((0..16).map(|c| (Channel { volume: 0.03, ..tone(&[("porta", 50.0)]) }, notes(c))).chain(held).collect());
+    let [one, many] = [12000, 250].map(|frames| {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank(), SR as f32);
+        r.play();
+        live(&mut r, frames, 0.5)
+    });
+    for from in (0..10).map(|n| f64::from(n) * 0.05) {
+        let (a, b) = (energy(&one, from, from + 0.05), energy(&many, from, from + 0.05));
+        assert!(a > 0.0 && (a / b - 1.0).abs() < 0.01, "{from} s: {a} {b}");
+    }
+}
+
+#[test]
+fn a_legato_note_its_voice_never_reaches_is_never_glided_from() {
+    // A sample played as it was recorded, its note held a step and a half: the voice has ended
+    // when C6 takes it over at 0.25 s, so C5 is the last the channel played. A tenth of a second
+    // of it ends before, in the same block; a quarter of a second ends right there, the last
+    // frame of the sample the one before C6's, in one block or between two.
+    for (len, frames) in [(SR / 10, 12000), (SR / 4, 12000), (SR / 4, 1000)] {
+        let mut bank = SampleBank::new();
+        bank.insert("short".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![(0..len).map(|i| (i as f32 * 0.1).sin() * 0.5).collect()] }));
+        let mut sampler = Plugin::new(PluginKind::Sampler);
+        sampler.sample = "short".into();
+        let channel = Channel { plugin: sampler, volume: 1.0, ..channel(&[("mono", 1.0), ("porta", 250.0)]) };
+        let p = project(vec![(channel, vec![at(0, 3, 60), at(2, 2, 72)])]);
+        let id = p.channels[0].id;
+        let mut r = Renderer::new(Arc::new(p), Arc::new(bank), SR as f32);
+        r.play();
+        let heard = live(&mut r, frames, 0.5);
+        if len == SR / 4 {
+            let (last, after) = (heard.channels[0][len as usize - 1], &heard.channels[0][len as usize..]);
+            assert!(last != 0.0 && after.iter().all(|s| *s == 0.0), "the sample's last frame is heard, nothing after it");
+        }
+        assert_eq!(glided_from(&r.struck, id, u64::MAX), 60.0, "{len} frames of sample in blocks of {frames}");
+    }
+}
+
+#[test]
+fn a_legato_note_further_than_a_glide_goes_is_glided_from_where_its_glide_arrives() {
+    // C#1, then B6 seventy semitones up at 0.25 s, legato: the glide stops four octaves up, at
+    // C#5. A flagged note after it glides in from there.
+    let p = project(vec![(tone(&[("mono", 1.0), ("porta", 50.0)]), vec![at(0, 4, 25), at(2, 2, 95), Note { porta: true, ..at(6, 2, 60) }])]);
+    let id = p.channels[0].id;
+    let mut r = Renderer::new(Arc::new(p), bank(), SR as f32);
+    r.play();
+    let heard = live(&mut r, 1000, 0.7);
+    assert!(near(hz(&heard, 0.3, 0.45), 73), "{}", hz(&heard, 0.3, 0.45));
+    assert_eq!(glided_from(&r.struck, id, u64::MAX), 73.0);
 }
 
 #[test]

@@ -570,6 +570,9 @@ pub(crate) struct Voice {
     env: Option<Env>,
     /// Fast fade-out (transport stop): current gain and its per-sample decrement.
     fade: Option<(f32, f32)>,
+    /// How far above its key the voice sounds unbent, in semitones, beyond what its key says: a
+    /// plucked string has no length for a pitch under its lowest one. 0 for every other.
+    tuned: f32,
     /// Pitch bend: semitones from the note's own key and the ratio that makes.
     bend: f32,
     ratio: f32,
@@ -644,7 +647,7 @@ impl Voice {
             drive,
         };
         let (mut hat, mut sculpt, mut delay) = (None, None, delay);
-        let (mut group, mut pan, mut recorded) = (0, pan, false);
+        let (mut group, mut pan, mut recorded, mut tuned) = (0, pan, false, 0.0);
         let (src, env) = match p.kind {
             PluginKind::TripleOsc => {
                 let oscs = std::array::from_fn(|i| (Osc::with_phase(i as f32 * 0.31), Wave::Saw, 0.0, 0.0));
@@ -766,6 +769,8 @@ impl Voice {
                 let len = ((period - lag).round() as usize).clamp(2, MAX_LINE);
                 // A pitch out of all range leaves no period to divide by: the string then runs as cut.
                 let rate = Some((len as f32 + lag) / period).filter(|r| r.is_finite()).map_or(1.0, |r| r.clamp(0.5, 2.0));
+                // What it sounds at: `rate` steps a frame round a loop of `len + lag` steps.
+                tuned = Some(12.0 * (sr * rate / (len as f32 + lag) / note_hz(semis)).log2()).filter(|t| t.is_finite()).unwrap_or(0.0);
                 let mut noise = Noise(u32::from(key) * 7919 + 1);
                 let mut line = spare.lines.pop().unwrap_or_else(|| {
                     spare.made += 1;
@@ -815,6 +820,7 @@ impl Voice {
             choke: f64::INFINITY,
             env,
             fade: None,
+            tuned,
             bend: 0.0,
             ratio: 1.0,
             glide: (0, 0.0, 0.0),
@@ -1055,18 +1061,35 @@ impl Voice {
         self.follow(ch);
     }
 
-    /// The pitch it plays, in semitones (its key and the bend it has).
+    /// The pitch it plays, in semitones (its key and the bend it has, as it sounds).
     pub fn pitch(&self) -> f32 {
-        f32::from(self.key) + self.bend
+        f32::from(self.key) + self.tuned + self.bend
+    }
+
+    /// A plucked string's place in its line (steps, with the step under way), the line's length
+    /// and the steps once round its loop: how far it goes in a frame is the pitch it plays.
+    #[cfg(test)]
+    pub fn string(&self) -> Option<(f32, f32, f32)> {
+        match &self.src {
+            Source::Pluck { line, idx, damp, phase, .. } => {
+                Some((*idx as f32 + *phase, line.len() as f32, line.len() as f32 + damp * 0.5 / (1.0 - damp * 0.5) - 0.5))
+            }
+            _ => None,
+        }
+    }
+
+    /// The pitch (semitones, as it sounds) a glide to `semis` from its key arrives at ([`Voice::glide`]).
+    pub fn reached(&self, semis: f32) -> f32 {
+        f32::from(self.key) + self.tuned + semis.clamp(-MAX_BEND, MAX_BEND)
     }
 
     /// At its first frame, the voice of a portamento note ([`Voice::porta_in`]) starts at `from`
-    /// (semitones; none when not finite), as far as the whole keyboard lies from its key
-    /// ([`MAX_GLIDE_IN`]), and glides to the pitch it was given.
+    /// (semitones, as it sounds; none when not finite), as far as the whole keyboard lies from its
+    /// key ([`MAX_GLIDE_IN`]), and glides to the pitch it was given.
     pub fn glide_in(&mut self, from: f32) {
         let Some(frames) = self.porta_in.take().filter(|_| from.is_finite()) else { return };
         let to = self.bend;
-        self.bend = (from - f32::from(self.key)).clamp(-MAX_GLIDE_IN, MAX_GLIDE_IN);
+        self.bend = (from - f32::from(self.key) - self.tuned).clamp(-MAX_GLIDE_IN, MAX_GLIDE_IN);
         self.ratio = key_ratio(self.bend);
         self.glide(self.delay, to, frames);
     }

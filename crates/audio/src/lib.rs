@@ -417,6 +417,9 @@ pub struct Renderer {
     /// The legato notes' filters waiting for their frames, earliest first, with room for
     /// [`MAX_HANDOFFS`] made before the first block; and the frames rendered so far, their clock.
     handoffs: Vec<Handoff>,
+    /// Scratch with the same room: the places in `handoffs` of the block's, by voice and then
+    /// frame, so each voice finds its own at once.
+    by_voice: Vec<usize>,
     elapsed: u64,
     /// What notes became that waits for its frame, earliest first, with room for [`MAX_WAITING`]
     /// made before the first block, and the order the next one is made in; and the frames of the
@@ -612,6 +615,7 @@ impl Renderer {
             voices: Vec::with_capacity(MAX_VOICES),
             next_voice: 1,
             handoffs: Vec::with_capacity(MAX_HANDOFFS),
+            by_voice: Vec::with_capacity(MAX_HANDOFFS),
             elapsed: 0,
             waiting: std::collections::BinaryHeap::with_capacity(MAX_WAITING),
             made: 0,
@@ -1823,26 +1827,40 @@ impl Renderer {
         self.touches.clear();
     }
 
-    /// What happens at block frame `at` (of the block of `frames` from frame `clock` of the
-    /// renderer's clock) before the voices play it, the block being played up to there: the
-    /// legato notes that take over a voice since `since` (of `self.handoffs[..due]`), and the
-    /// voices that start there, those started first first. Each is kept in mind as what its
-    /// channel plays from there ([`Struck`]), a legato note only when its voice has sounded up to
-    /// it; a portamento note's voice first finds the note before it to glide in from. Answers
-    /// the next block frame at which something does (`frames` for none). Nothing is allocated.
-    fn onsets_at(&mut self, channels: &[Channel], clock: u64, (since, at): (u64, usize), frames: usize, due: usize) -> usize {
-        let frame = clock + at as u64;
-        // (The queue is in the order of its frames.)
-        let handoffs = self.handoffs.get(..due).unwrap_or_default();
-        let (first, after) = (handoffs.partition_point(|h| h.at < since), handoffs.partition_point(|h| h.at <= frame));
-        for h in handoffs.get(first..after).unwrap_or_default().iter().filter(|h| h.note) {
+    /// Keeps in mind each legato note of `self.handoffs[heard..upto]` whose voice has played its
+    /// frame, so is still there, as what its channel plays from that frame ([`Struck`]): the pitch
+    /// its glide arrives at. Nothing is allocated.
+    fn legato_heard(&mut self, channels: &[Channel], heard: usize, upto: usize) {
+        for h in self.handoffs.get(heard..upto).unwrap_or_default().iter().filter(|h| h.note) {
             let v = self.voices.iter().find(|v| v.id == h.voice);
             if let (Some(v), Some((semis, _))) = (v, h.glide)
                 && let Some(ch) = channels.get(v.channel)
             {
-                remember(&mut self.struck, ch.id, h.at, f32::from(v.key) + semis);
+                remember(&mut self.struck, ch.id, h.at, v.reached(semis));
             }
         }
+    }
+
+    /// What happens at block frame `at` (of the block of `frames` from frame `clock` of the
+    /// renderer's clock) before the voices play it, the block being played up to there: the
+    /// legato notes before it that took over a voice (of `self.handoffs[heard..due]`,
+    /// [`Renderer::legato_heard`]), and the voices that start there, those started first first.
+    /// Each is kept in mind as what its channel plays from there ([`Struck`]); a portamento
+    /// note's voice first finds the note before it to glide in from. Answers the next block
+    /// frame at which something does (`frames` for none; the frame after a legato note's, once
+    /// its voice has played it). `heard` is how much of the queue is kept in mind and `next` where
+    /// to look for the next legato note; both only go forward. Nothing is allocated.
+    fn onsets_at(&mut self, channels: &[Channel], clock: u64, at: usize, (heard, next): (&mut usize, &mut usize), frames: usize, due: usize) -> usize {
+        let frame = clock + at as u64;
+        // (The queue is in the order of its frames. Nothing of the block has been played at its start.)
+        let handoffs = self.handoffs.get(..due).unwrap_or_default();
+        let upto = if at == 0 { *heard } else { handoffs.partition_point(|h| h.at < frame).max(*heard) };
+        while handoffs.get(*next).is_some_and(|h| !h.note || h.at < frame) {
+            *next += 1;
+        }
+        let legato = handoffs.get(*next).map(|h| (h.at + 1 - clock) as usize);
+        self.legato_heard(channels, *heard, upto);
+        *heard = upto;
         for v in self.voices.iter_mut().filter(|v| v.onset && v.delay <= at) {
             v.onset = false;
             let Some(ch) = channels.get(v.channel) else { continue };
@@ -1851,7 +1869,6 @@ impl Renderer {
             remember(&mut self.struck, ch.id, frame, pitch);
         }
         let voice = self.voices.iter().filter(|v| v.onset && v.delay > at).map(|v| v.delay).min();
-        let legato = handoffs.get(after..).unwrap_or_default().iter().find(|h| h.note).map(|h| (h.at - clock) as usize);
         voice.into_iter().chain(legato).min().unwrap_or(frames).min(frames)
     }
 
@@ -1901,18 +1918,26 @@ impl Renderer {
         let due = self.handoffs.partition_point(|h| h.at < clock + frames as u64);
         // The block is played in stretches, each up to the next frame a note starts or a legato
         // note takes over at, so what each channel plays is kept in mind in the order it sounds.
-        let (mut lo, mut since) = (0, 0);
+        // Each voice's in the order of their frames (the queue's own order where they share one).
+        let handoffs = self.handoffs.get(..due).unwrap_or_default();
+        let key = |i: usize| handoffs.get(i).map_or((u64::MAX, u64::MAX, i), |h| (h.voice, h.at, i));
+        self.by_voice.clear();
+        self.by_voice.extend(0..due);
+        self.by_voice.sort_unstable_by_key(|&i| key(i));
+        let (mut lo, mut heard, mut next) = (0, 0, 0);
         while lo < frames || lo == 0 {
-            let hi = self.onsets_at(channels, clock, (since, lo), frames, due);
-            since = clock + lo as u64 + 1;
+            let hi = self.onsets_at(channels, clock, lo, (&mut heard, &mut next), frames, due);
             let (bufs, spare, bends, gates) = (&mut self.mix.bufs, &mut self.spare, &self.bends, &mut self.gates);
-            let handoffs = self.handoffs.get(..due).unwrap_or_default();
+            let (handoffs, by_voice) = (self.handoffs.get(..due).unwrap_or_default(), self.by_voice.as_slice());
+            let key = |i: usize| handoffs.get(i).map_or((u64::MAX, u64::MAX, i), |h| (h.voice, h.at, i));
             self.voices.retain_mut(|v| {
                 // (`delay` is the block frame the voice starts at until the block has been played.)
                 let (id, start) = (v.id, v.delay.max(lo));
-                // What takes the voice over from where it is in the block; in its first stretch, all before it too.
+                // What takes the voice over in this stretch; in its first, all before it too.
                 let from_frame = if v.delay >= lo { 0 } else { clock + lo as u64 };
-                let mut mine = handoffs.iter().filter(move |h| h.voice == id && h.at >= from_frame).peekable();
+                let first = by_voice.partition_point(|&i| key(i) < (id, from_frame, 0));
+                let after = by_voice.partition_point(|&i| key(i) < (id, clock + hi as u64, 0));
+                let mut mine = by_voice.get(first..after).unwrap_or_default().iter().filter_map(|&i| handoffs.get(i)).peekable();
                 let mut sound = || {
                     let ch = channels.get(v.channel)?;
                     if lo == 0 {
@@ -1954,6 +1979,8 @@ impl Renderer {
             }
             lo = hi;
         }
+        // The legato notes at the block's last frames, once their voices have played them.
+        self.legato_heard(channels, heard, due);
         for v in &mut self.voices {
             v.delay -= v.delay.min(frames);
         }

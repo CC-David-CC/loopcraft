@@ -1118,6 +1118,12 @@ mod tests {
         rig.run("view.pianoRoll", json!({"open": true}));
         rig.h.get_by_label("Piano roll, 1 notes of Kick in Pattern 1, 0 selected");
         rig.h.get_by_role_and_label(Role::ListItem, "C5, bar 1 step 5, 1 step");
+        // The kinds of note drawn are keys that say whether they are on; a portamento note says it is one.
+        assert_eq!(toggled(&rig, Role::Button, "Portamento"), Some(Toggled::False));
+        click(&mut rig, Role::Button, "Portamento");
+        assert!(rig.app().session.view.piano.porta && toggled(&rig, Role::Button, "Portamento") == Some(Toggled::True));
+        rig.run("note.porta", json!({"indexes": [0]}));
+        rig.h.get_by_role_and_label(Role::ListItem, "C5, bar 1 step 5, 1 step, portamento");
         rig.run("playlist.addClip", json!({"track": 1, "start": 0}));
         rig.h.state_mut().dock.top_tab = crate::Panel::Playlist;
         rig.frames(3);

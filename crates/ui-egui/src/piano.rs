@@ -426,9 +426,10 @@ fn cycled(resp: &Response, at: usize, len: usize) -> Option<usize> {
     Some((at + step) % len.max(1))
 }
 
-/// A key of the tool strip with a caption, lit while `on`.
+/// A key of the tool strip with a caption, lit while `on`: to a screen reader, a button pressed or not.
 fn caption_key(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, id: &str, rect: Rect, caption: &str, on: bool, hint: &str) -> Response {
     let resp = widgets::strip_button(app, ui, p, id, rect, None, on, hint);
+    widgets::access(app, ui, resp.id, |node| node.set_toggled(on.into()));
     p.text(rect.center(), Align2::CENTER_CENTER, caption, font(11.0), if on { t::TEXT_DARK() } else { t::TEXT() });
     resp
 }
@@ -957,7 +958,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         // A note of a kit goes by its pad's name, to the eye and to a screen reader.
         let name = || crate::pads::key_pad(&ch.plugin, n.key).unwrap_or_else(|| key_name(n.key));
         focus::item(app, ui, egui::Id::new(("piano.note", i)), nr.intersect(grid), || {
-            (format!("{}, {}", name(), focus::place(n.start, n.len, project.bar_ticks())), app.piano.selected.contains(&i))
+            let porta = if n.porta { ", portamento" } else { "" };
+            (format!("{}, {}{porta}", name(), focus::place(n.start, n.len, project.bar_ticks())), app.piano.selected.contains(&i))
         });
         // Shaded, a note is as bright as it is loud.
         let fill = color.gamma_multiply(if set.velocity_shade { 0.4 + 0.6 * n.vel.clamp(0.0, 1.0) } else { 1.0 });
