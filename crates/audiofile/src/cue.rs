@@ -100,11 +100,16 @@ enum Layout {
 /// samples per block of its extension and the whole blocks of the data chunk. `Frames` for a file
 /// without one (no frame is moved where nothing says how); `None` for a format whose blocks are not
 /// known, and for ADPCM whose samples per block are not the frames a decoder makes of a block of
-/// that size (or whose blocks are empty), whose points cannot be placed.
+/// that size (or whose blocks are empty), whose points cannot be placed. `None` too for a file
+/// with more than one `fmt ` chunk, whose layout depends on which a decoder reads.
 fn layout(bytes: &[u8]) -> Option<Layout> {
-    let Some((_, fmt)) = chunks(bytes).find(|(id, _)| *id == b"fmt ") else {
+    let mut formats = chunks(bytes).filter(|(id, _)| *id == b"fmt ");
+    let Some((_, fmt)) = formats.next() else {
         return Some(Layout::Frames);
     };
+    if formats.next().is_some() {
+        return None;
+    }
     let tag = u16_at(fmt, 0)?;
     match tag {
         // PCM, IEEE float, A-law, µ-law, and the extensible header, which holds PCM or float.
@@ -144,7 +149,7 @@ fn frame(point: &[u8], layout: Layout) -> Option<usize> {
         Layout::Frames => Some(offset),
         Layout::Blocks { bytes, frames, count } => {
             let start = usize::try_from(u32_at(point, 16)?).ok()?;
-            if point.get(8..12) != Some(b"data") || u32_at(point, 12)? != 0 || start % bytes != 0 || start / bytes >= count || offset >= frames {
+            if point.get(8..12) != Some(b"data") || u32_at(point, 12)? != 0 || !start.is_multiple_of(bytes) || start / bytes >= count || offset >= frames {
                 return None;
             }
             (start / bytes).checked_mul(frames)?.checked_add(offset)
@@ -398,8 +403,12 @@ mod tests {
         } else {
             [le16(2), le16(frames)].concat()
         };
-        // Tag, channels, rate, bytes a second, block align, bits, then the extension.
-        let fmt = [&le16(tag)[..], &le16(1), &le(8000), &le(4055), &le16(BLOCK.0 as u16), &le16(4), &extension].concat();
+        // Tag, channels, rate, bytes a second (a block's bytes for each block's frames, rounded
+        // down), block align, bits, then the extension.
+        let rate = 8000 * BLOCK.0 / per_block(tag) as u32;
+        let fmt = [&le16(tag)[..], &le16(1), &le(8000), &le(rate), &le16(BLOCK.0 as u16), &le16(4), &extension].concat();
+        // The frames the file decodes to, which a compressed file gives in a fact chunk.
+        let fact = le(4 * per_block(tag) as u32);
         let cue: Vec<u8> = le(points.len() as u32)
             .into_iter()
             .chain(
@@ -412,8 +421,37 @@ mod tests {
         let header: &[u8] = if tag == MS { &[0, 16, 0, 0, 0, 0, 0] } else { &[] };
         let block = [header, &vec![0; BLOCK.0 as usize - header.len()]].concat();
         let data = block.repeat(4);
-        let body = [&b"WAVE"[..], b"fmt ", &le(fmt.len() as u32), &fmt, b"data", &le(data.len() as u32), &data, b"cue ", &le(cue.len() as u32), &cue].concat();
+        let body = [
+            &b"WAVE"[..],
+            b"fmt ",
+            &le(fmt.len() as u32),
+            &fmt,
+            b"fact",
+            &le(4),
+            &fact,
+            b"data",
+            &le(data.len() as u32),
+            &data,
+            b"cue ",
+            &le(cue.len() as u32),
+            &cue,
+        ]
+        .concat();
         [&b"RIFF"[..], &le(body.len() as u32), &body].concat()
+    }
+
+    #[test]
+    fn a_file_with_two_format_chunks_has_no_markers() {
+        let file = adpcm(IMA, &[(BLOCK.0, 100)]);
+        // A second fmt chunk after the first, saying blocks of 128 bytes (249 frames).
+        let mut second = file[12..12 + 28].to_vec();
+        second[8 + 12..8 + 14].copy_from_slice(&128u16.to_le_bytes());
+        second[8 + 18..8 + 20].copy_from_slice(&249u16.to_le_bytes());
+        let mut twice = [&file[..40], &second[..], &file[40..]].concat();
+        let riff = (twice.len() - 8) as u32;
+        twice[4..8].copy_from_slice(&riff.to_le_bytes());
+        assert_eq!(wav_markers(&file), [BLOCK.1 + 100]);
+        assert!(wav_markers(&twice).is_empty(), "which fmt chunk places the cue is not known");
     }
 
     #[test]
