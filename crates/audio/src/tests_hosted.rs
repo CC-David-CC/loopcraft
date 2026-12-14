@@ -831,6 +831,37 @@ fn an_export_tells_hosted_plugins_the_song_stopped_from_its_last_frame_at_the_te
     }
 }
 
+#[test]
+fn a_file_export_tells_hosted_plugins_the_tempo_its_last_block_played_at_through_the_tail() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip, TEMPO_RANGE};
+    // A bar at 125 BPM whose tempo rises to 250 over its last ticks but one (382 to 383). At 48 kHz
+    // its last block starts before the rise and ends a hair short of the bar's end, where the
+    // export stops it: the tempo there is 250, but what was last played at is 125.
+    let mut p = Project { tempo: 125.0, ..project() };
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 82), true);
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("clock", 83), false), ..EffectSlot::default() });
+    let value = |bpm: f32| (bpm - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
+    let points = vec![AutoPoint::at(0, value(125.0)), AutoPoint::at(382, value(125.0)), AutoPoint::at(383, value(250.0))];
+    p.automation.push(AutomationClip { target: Target::Tempo, points, ..AutomationClip::default() });
+    for (track, source) in [ClipSource::Pattern { index: 0 }, ClipSource::Automation { index: 0 }].into_iter().enumerate() {
+        p.clips.push(Clip { track, start: 0, len: 4 * PPQ, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    }
+    let (out, body) = render_span(Arc::new(p), Arc::new(SampleBank::new()), 48000, PlayMode::Song, None, 1.0);
+    assert_eq!(body, 92160, "a bar at 125 BPM");
+    for uid in [82, 83] {
+        let parts = clocked(uid);
+        assert_eq!(parts.iter().map(|(frames, _)| frames).sum::<usize>(), out.frames(), "every frame, once");
+        let played = parts.iter().take_while(|(_, t)| t.playing).count();
+        let last = played.checked_sub(1).and_then(|n| parts.get(n)).map(|(_, t)| t.tempo);
+        assert!(last.is_some_and(|tempo| (tempo - 125.0).abs() < 0.01), "the last block played at 125: {parts:?}");
+        let tail = parts.get(played..).unwrap_or_default();
+        assert!(!tail.is_empty(), "a tail: {parts:?}");
+        for (_, t) in tail {
+            assert!(!t.playing && (t.tempo - 125.0).abs() < 0.01, "stopped through the tail, at the tempo it last played at: {t:?}");
+        }
+    }
+}
+
 /// The stand-in that keeps, in [`CUED`], each block's length, how many notes start in it, and
 /// whether it was told the song plays.
 struct Cued;
