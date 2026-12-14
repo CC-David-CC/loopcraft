@@ -549,6 +549,9 @@ pub(crate) struct Voice {
     pub pan: f32,
     /// Frames to wait before the note starts.
     pub delay: usize,
+    /// The block frame its `gate` and `choke` count from: `delay` until it plays, then the frame
+    /// it has played the block up to ([`Voice::played_to`]).
+    counted: usize,
     /// Frames until note-off; infinite for held notes.
     pub gate: f64,
     /// The channel and key a player holds down for it; `None` for a note of the song.
@@ -816,6 +819,7 @@ impl Voice {
             vel: vel.clamp(0.0, 1.5),
             pan,
             delay,
+            counted: delay,
             gate,
             played: None,
             lane: 0,
@@ -1002,28 +1006,41 @@ impl Voice {
 
     /// Whether the note has started and is still held at block frame `at`.
     pub fn held_at(&self, at: usize) -> bool {
-        self.fade.is_none() && self.delay <= at && self.delay as f64 + self.gate.min(self.choke) > at as f64
+        self.fade.is_none() && self.delay <= at && self.counted as f64 + self.gate.min(self.choke) > at as f64
     }
 
     /// The block frame where another note cuts it off (a choke or a fade out), or infinity.
     pub fn cut_at(&self) -> f64 {
         let faded = self.fade.map_or(f64::INFINITY, |(gain, dec)| if dec > 0.0 { f64::from((gain - 1.0).max(0.0) / dec) } else { 0.0 });
-        self.delay as f64 + self.choke.min(faded).max(0.0)
+        self.counted as f64 + self.choke.min(faded).max(0.0)
     }
 
     /// Cuts the note off at block frame `at`, with the fade of a fast release; a note that starts
     /// later is left alone.
     pub fn choke(&mut self, at: usize) {
         if at >= self.delay {
-            self.choke = self.choke.min((at - self.delay) as f64);
+            self.choke = self.choke.min(at.saturating_sub(self.counted) as f64);
         }
+    }
+
+    /// The voice has played the block up to block frame `at` (from its first frame, or from
+    /// where it had got to): what it is held for and cut off at counts from there.
+    pub fn played_to(&mut self, at: usize) {
+        self.counted = self.counted.max(at);
+    }
+
+    /// A new block starts, `frames` after the last: the voice's frames count from its first, or
+    /// from the new block's first.
+    pub fn next_block(&mut self, frames: usize) {
+        self.delay -= self.delay.min(frames);
+        self.counted = self.delay;
     }
 
     /// Mono legato: instead of a new note starting at block frame `at`, this one is held for the
     /// new note's `gate`. The glide to the new note's pitch and its filter wait in the renderer
     /// for its frame ([`Voice::glide`], [`Voice::hand_over`]).
     pub fn legato(&mut self, at: usize, gate: f64, played: Option<(usize, u8)>) {
-        self.gate = at.saturating_sub(self.delay) as f64 + gate;
+        self.gate = at.saturating_sub(self.counted) as f64 + gate;
         self.played = played;
     }
 

@@ -661,17 +661,48 @@ fn same_in_any_blocks(p: &Project, bank: &Arc<SampleBank>, secs: f64) -> Vec<f32
 
 #[test]
 fn a_legato_note_in_the_amp_delay_of_a_voice_started_in_place_of_one_that_ran_out_starts_its_own() {
-    // A tenth of a second of sample a tenth of a second into its note; E5 at 0.25 s, legato,
-    // after the sample has run out: E5 starts a voice of its own, sounding from 0.35 s. G5 at
-    // 0.3 s comes before that voice sounds, so starts one of its own too, from 0.4 s.
-    let (mut p, bank) = short_sample(SR / 10, 50.0, vec![at(0, 4, 60), at(2, 2, 64), Note { start: 58, len: 24, ..at(0, 1, 67) }]);
+    // A tenth of a second of sample a tenth of a second into its note, and a glide of a tenth
+    // of a second; E5 (flagged) at 0.25 s, legato, after the sample has run out: E5 starts a
+    // voice of its own, sounding from 0.35 s. G5 (flagged) at 0.3 s comes before that voice
+    // sounds, so starts one of its own too, from 0.4 s, gliding in from where E5 got to by then.
+    // C6 at 0.375 s, legato, takes E5's voice over, the one held there.
+    let notes = vec![at(0, 4, 60), Note { porta: true, ..at(2, 2, 64) }, Note { start: 58, len: 24, porta: true, ..at(0, 1, 67) }, at(3, 1, 72)];
+    let (mut p, bank) = short_sample(SR / 10, 100.0, notes);
     if let Some(ch) = p.channels.first_mut() {
-        ch.plugin.set(sm::ENV_DELAY, 0.1);
+        assert!(ch.plugin.set(sm::ENV_DELAY, 0.1));
     }
     let heard = same_in_any_blocks(&p, &bank, 0.6);
     // E5's sample has ended by 0.45 s; G5's sounds on.
     let g5 = energy(&AudioBuffer { sample_rate: SR, channels: vec![heard] }, 0.46, 0.5);
     assert!(g5 > 0.0, "{g5}");
+    // At 0.41 s, in one block or in blocks of 240 frames: E5's voice glides on to C6 (to E5,
+    // a quarter of the way from C5 to E5 at 0.375 s, it would be at E♭5), and G5 has glided in
+    // from where it had got to at 0.4 s.
+    let [one, many] = [SR as usize * 41 / 100, 240].map(|frames| {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), SR as f32);
+        r.play();
+        live(&mut r, frames, 0.41);
+        [64, 67].map(|key| r.voices.iter().find(|v| v.key == key).map_or(0.0, Voice::heard_pitch))
+    });
+    assert!(one[0] > 64.0 && one[1] > 62.0 && one[1] < 66.0, "{one:?}");
+    assert!((one[0] - many[0]).abs() < 0.01 && (one[1] - many[1]).abs() < 0.01, "{one:?} {many:?}");
+}
+
+#[test]
+fn a_legato_note_that_starts_in_place_of_a_voice_that_ran_out_cuts_off_its_cut_group() {
+    // A fifth of a second of sample under a note held half a second, on a channel whose notes
+    // cut a held tone off; E5 just after 0.25 s, legato, after the sample has run out, starts a
+    // voice of its own, and cuts the tone off there, whatever the size of the blocks.
+    let (p, bank) = short_sample(SR / 5, 50.0, vec![]);
+    let mut sampled = Channel { volume: 0.0, ..p.channels.into_iter().next().unwrap_or_default() };
+    assert!(sampled.settings.set("cut", 1.0));
+    let held = tone(&[("cut_by", 1.0)]);
+    let e5 = Note { start: 49, len: 47, ..at(0, 1, 64) };
+    let p = project(vec![(sampled, vec![at(0, 4, 60), e5]), (held, vec![at(0, 4, 57)])]);
+    let heard = same_in_any_blocks(&p, &bank, 0.5);
+    let x = AudioBuffer { sample_rate: SR, channels: vec![heard] };
+    let (before, after) = (energy(&x, 0.1, 0.24), energy(&x, 0.27, 0.5));
+    assert!(before > 0.0 && after == 0.0, "{before} {after}");
 }
 
 #[test]
