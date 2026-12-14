@@ -19,12 +19,9 @@ use crate::{SampleBank, cutoff_hz, key_ratio};
 
 /// The furthest a glide bends a voice from its own key, in semitones.
 const MAX_BEND: f32 = 48.0;
-/// The furthest a portamento note starts from its own key ([`Voice::start_from`]): from one end
+/// The furthest a portamento note starts from its own key ([`Voice::glide_in`]): from one end
 /// of the keyboard to the other, with the fine pitch of both notes. Its pitch stays on the keyboard.
 const MAX_GLIDE_IN: f32 = 130.0;
-/// The most glides a voice keeps waiting for their frames (slides, legato notes, a portamento
-/// note's own: [`Voice::glide`]).
-const MAX_GLIDES: usize = 8;
 /// How long the step at a loop seam takes to fade out, in seconds.
 const SEAM_SECS: f32 = 0.005;
 /// The most regions of a SoundFont preset one note sounds (a stereo pair, twice over).
@@ -559,6 +556,12 @@ pub(crate) struct Voice {
     /// The order its note was started in, which the Envelope Controllers know it by (the
     /// renderer's gate of it); 0 for a voice no controller hears (an audio clip's).
     pub cue: u64,
+    /// A note's voice whose first frame is still to come: there the renderer notes its pitch for
+    /// the portamento notes after it, and a portamento note glides in from the note before it
+    /// ([`Voice::glide_in`]).
+    pub onset: bool,
+    /// A portamento note's glide in: the frames it takes ([`loopcraft_project::Note::porta`]).
+    pub porta_in: Option<f64>,
     /// Frames until another note cuts it off (mono, a cut group, the polyphony limit).
     choke: f64,
     env: Option<Env>,
@@ -567,12 +570,8 @@ pub(crate) struct Voice {
     /// Pitch bend: semitones from the note's own key and the ratio that makes.
     bend: f32,
     ratio: f32,
-    /// The glide under way: where it ends and semitones per frame (0 = none).
-    glide: (f32, f32),
-    /// The glides waiting for their frames ([`Voice::glide`]), soonest first, `queued` of them:
-    /// frames until each starts, where it ends and the frames it takes.
-    then: [(usize, f32, f64); MAX_GLIDES],
-    queued: usize,
+    /// The glide under way: frames until it starts, where it ends and semitones per frame (0 = none).
+    glide: (usize, f32, f32),
     /// A hat of the Drum Machine: an open one (`true`), which a closed one (`false`) cuts off.
     hat: Option<bool>,
     /// The choke group of a pad of the Drum Pads (0 = none): a hit cuts off the others of its group.
@@ -808,14 +807,14 @@ impl Voice {
             played: None,
             lane: 0,
             cue: 0,
+            onset: false,
+            porta_in: None,
             choke: f64::INFINITY,
             env,
             fade: None,
             bend: 0.0,
             ratio: 1.0,
-            glide: (0.0, 0.0),
-            then: [(0, 0.0, 0.0); MAX_GLIDES],
-            queued: 0,
+            glide: (0, 0.0, 0.0),
             hat,
             group,
             sample_rate: sr,
@@ -1004,11 +1003,10 @@ impl Voice {
         }
     }
 
-    /// Mono legato: instead of a new note starting at block frame `at`, this one glides to it
-    /// (`semis` from its own key) over `frames` and is held for the new note's `gate`. The new
-    /// note's filter waits in the renderer for its frame ([`Voice::hand_over`]).
-    pub fn legato(&mut self, at: usize, semis: f32, frames: f64, gate: f64, played: Option<(usize, u8)>) {
-        self.glide(at, semis, frames);
+    /// Mono legato: instead of a new note starting at block frame `at`, this one is held for the
+    /// new note's `gate`. The glide to the new note's pitch and its filter wait in the renderer
+    /// for its frame ([`Voice::glide`], [`Voice::hand_over`]).
+    pub fn legato(&mut self, at: usize, gate: f64, played: Option<(usize, u8)>) {
         self.gate = at.saturating_sub(self.delay) as f64 + gate;
         self.played = played;
     }
@@ -1054,6 +1052,22 @@ impl Voice {
         self.follow(ch);
     }
 
+    /// The pitch it plays, in semitones (its key and the bend it has).
+    pub fn pitch(&self) -> f32 {
+        f32::from(self.key) + self.bend
+    }
+
+    /// At its first frame, the voice of a portamento note ([`Voice::porta_in`]) starts at `from`
+    /// (semitones; none when not finite), as far as the whole keyboard lies from its key
+    /// ([`MAX_GLIDE_IN`]), and glides to the pitch it was given.
+    pub fn glide_in(&mut self, from: f32) {
+        let Some(frames) = self.porta_in.take().filter(|_| from.is_finite()) else { return };
+        let to = self.bend;
+        self.bend = (from - f32::from(self.key)).clamp(-MAX_GLIDE_IN, MAX_GLIDE_IN);
+        self.ratio = key_ratio(self.bend);
+        self.glide(self.delay, to, frames);
+    }
+
     /// Sets the pitch `semis` semitones from the note's own key.
     pub fn tune(&mut self, semis: f32) {
         self.bend = semis.clamp(-MAX_BEND, MAX_BEND);
@@ -1062,32 +1076,9 @@ impl Voice {
 
     /// Glides the pitch to `semis` semitones from the note's own key over `frames`, starting at
     /// block frame `at`. The pitch moves, the phase never jumps: no click.
-    /// Glides waiting for their frames are kept in the order of those frames, and each takes over
-    /// from where the pitch has got to as its frame comes, whatever was asked for first and
-    /// wherever the blocks split. Past [`MAX_GLIDES`] waiting, the one due last is not made.
     pub fn glide(&mut self, at: usize, semis: f32, frames: f64) {
-        let next = (at.saturating_sub(self.delay), semis.clamp(-MAX_BEND, MAX_BEND), frames);
-        let waiting = self.then.get(..self.queued).unwrap_or(&[]);
-        // After those of its own frame: of several at one frame the last asked for wins.
-        let place = waiting.partition_point(|g| g.0 <= next.0);
-        if self.queued >= MAX_GLIDES {
-            if place >= MAX_GLIDES {
-                return;
-            }
-            self.queued = MAX_GLIDES - 1;
-        }
-        self.then.copy_within(place..self.queued, place + 1);
-        if let Some(g) = self.then.get_mut(place) {
-            *g = next;
-        }
-        self.queued += 1;
-    }
-
-    /// Starts a portamento note `semis` semitones from its own key, as far as the whole keyboard
-    /// lies from it ([`MAX_GLIDE_IN`]), for a [`Voice::glide`] to its own pitch.
-    pub fn start_from(&mut self, semis: f32) {
-        self.bend = if semis.is_finite() { semis.clamp(-MAX_GLIDE_IN, MAX_GLIDE_IN) } else { 0.0 };
-        self.ratio = key_ratio(self.bend);
+        let to = semis.clamp(-MAX_BEND, MAX_BEND);
+        self.glide = (at.saturating_sub(self.delay), to, (to - self.bend) / frames.max(1.0) as f32);
     }
 
     /// The next frame at the project's own pitch.
@@ -1099,27 +1090,16 @@ impl Voice {
     /// The next frame, every note `master` times as fast as its own pitch (the master pitch as
     /// a speed; an audio clip's voice ignores it). At 1 every frame is what it was without one.
     pub fn next_at(&mut self, master: f32) -> Option<(f32, f32)> {
-        // Each glide whose frame has come takes over, from where the pitch has got to.
-        if self.queued > 0 {
-            let waiting = self.then.get_mut(..self.queued).unwrap_or(&mut []);
-            let due = waiting.iter().take_while(|g| g.0 == 0).count();
-            for &(_, to, frames) in waiting.iter().take(due) {
-                self.glide = (to, (to - self.bend) / frames.max(1.0) as f32);
-            }
-            for g in waiting.iter_mut().skip(due) {
-                g.0 -= 1;
-            }
-            self.then.copy_within(due..self.queued, 0);
-            self.queued -= due;
-        }
-        let (to, step) = &mut self.glide;
-        if *step != 0.0 {
+        let (wait, to, step) = &mut self.glide;
+        if *wait > 0 {
+            *wait -= 1;
+        } else if *step != 0.0 {
             let arrived = (*to - self.bend).abs() <= step.abs();
             let bend = if arrived { *to } else { self.bend + *step };
             if arrived {
                 *step = 0.0;
             }
-            // (Between where it was, which [`Voice::start_from`] may have put past [`MAX_BEND`], and where it goes.)
+            // (Between where it was, which [`Voice::glide_in`] may have put past [`MAX_BEND`], and where it goes.)
             self.bend = bend;
             self.ratio = key_ratio(bend);
         }

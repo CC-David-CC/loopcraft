@@ -425,18 +425,67 @@ fn the_polyphony_limit_holds_for_portamento_notes_in_any_size_of_block() {
 #[test]
 fn what_a_channel_played_last_is_remembered_by_channel_and_by_chord() {
     let mut struck = Vec::with_capacity(2);
-    assert!(strike(&mut struck, 7, 0, 57.0).is_nan(), "nothing before the first note");
-    assert_eq!(strike(&mut struck, 7, 100, 60.0), 57.0);
-    assert_eq!(strike(&mut struck, 7, 100, 64.0), 57.0, "a tone of the same chord");
-    assert_eq!(strike(&mut struck, 7, 200, 69.0), 64.0, "the last tone of the chord before");
-    // A note that starts before the last one kept (one scheduled ahead, on a channel without portamento) changes nothing.
-    assert!(strike(&mut struck, 7, 150, 40.0).is_nan());
-    assert_eq!(strike(&mut struck, 7, 300, 70.0), 69.0);
-    assert!(strike(&mut struck, 8, 200, 40.0).is_nan(), "each channel its own");
+    assert!(glided_from(&struck, 7, 0).is_nan(), "nothing before the first note");
+    remember(&mut struck, 7, 0, 57.0);
+    assert!(glided_from(&struck, 7, 0).is_nan(), "nor for a note of its chord");
+    remember(&mut struck, 7, 100, 60.0);
+    remember(&mut struck, 7, 100, 64.0);
+    assert_eq!(glided_from(&struck, 7, 100), 57.0, "a tone of a chord glides from the note before the chord");
+    assert_eq!(glided_from(&struck, 7, 200), 64.0, "the next from its last tone");
+    // A note that started before the last one kept in mind changes nothing.
+    remember(&mut struck, 7, 50, 40.0);
+    assert_eq!(glided_from(&struck, 7, 200), 64.0);
+    assert!(glided_from(&struck, 8, 200).is_nan(), "each channel its own");
+    remember(&mut struck, 8, 300, 40.0);
     // Past the room made, the channel that played longest ago makes way, and nothing grows.
-    assert!(strike(&mut struck, 9, 400, 50.0).is_nan());
+    remember(&mut struck, 9, 400, 50.0);
     assert_eq!((struck.len(), struck.capacity()), (2, 2));
-    assert_eq!(strike(&mut struck, 7, 500, 50.0), 70.0, "the one that played last is kept");
+    assert!(glided_from(&struck, 7, 500).is_nan());
+    assert_eq!((glided_from(&struck, 8, 500), glided_from(&struck, 9, 500)), (40.0, 50.0));
+}
+
+#[test]
+fn many_slides_in_one_block_each_take_over_at_their_frame() {
+    // A4 glides in from A3 from 0.5 s; from 0.55 s ten slides follow 8 ticks apart, the last to E5.
+    let slides = (0..10u32).map(|n| Note { start: 4 * STEP + 10 + 8 * n, len: 8, slide: true, ..at(0, 1, if n == 9 { 76 } else { 72 + 2 * (n as u8 % 2) }) });
+    let notes = [at(0, 2, 57), Note { porta: true, ..at(4, 12, 69) }].into_iter().chain(slides).collect();
+    let p = project(vec![(tone(&[("porta", 250.0)]), notes)]);
+    // In blocks of 12000 frames all of them fall in one; in blocks of 1000, a few in each.
+    let [small, large] = [1000, 12000].map(|frames| {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank(), SR as f32);
+        r.play();
+        live(&mut r, frames, 1.5)
+    });
+    for (from, to) in [(0.6, 0.7), (0.75, 0.85), (1.0, 1.4)] {
+        let (a, b) = (hz(&small, from, to), hz(&large, from, to));
+        assert!((a / b - 1.0).abs() < 0.01, "{from}–{to} s: {a} {b}");
+    }
+    assert!(near(hz(&large, 1.0, 1.4), 76), "the last slide is heard: {}", hz(&large, 1.0, 1.4));
+}
+
+#[test]
+fn a_note_played_while_porta_was_off_is_glided_from_when_it_sounds() {
+    // C5 echoes a second later, scheduled while the channel has no porta time; the porta time is
+    // set before A3 (flagged, at 0.5 s), which glides in from C5, not from the echo still to come.
+    let off = project(vec![(tone(&[("echoes", 1.0), ("echo_time", 10.0)]), vec![at(0, 2, 72), Note { porta: true, ..at(4, 4, 57) }])]);
+    let mut on = off.clone();
+    assert!(on.channels[0].settings.set("porta", 250.0));
+    let mut r = Renderer::new(Arc::new(off), bank(), SR as f32);
+    r.play();
+    let mut heard = live(&mut r, 1000, 0.25);
+    drop(r.install(r.basis().stage(Arc::new(on))));
+    heard.channels[0].extend(live(&mut r, 1000, 0.75).channels[0].iter());
+    let falling = [hz(&heard, 0.5, 0.6), hz(&heard, 0.62, 0.72)];
+    assert!(520.0 > falling[0] && falling[0] > falling[1] && falling[1] > 225.0, "down from C5: {falling:?}");
+}
+
+#[test]
+fn a_note_that_never_sounds_is_never_glided_from() {
+    // A Sampler with no sample makes no voice: nothing is kept in mind.
+    let mut r = Renderer::new(Arc::new(project(vec![(Channel { plugin: Plugin::new(PluginKind::Sampler), ..channel(&[]) }, vec![])])), bank(), SR as f32);
+    r.note_on(0, 57, 1.0);
+    live(&mut r, 1000, 0.1);
+    assert_eq!((r.voice_count(), r.struck.len()), (0, 0));
 }
 
 #[test]
@@ -445,6 +494,7 @@ fn the_pitch_memory_has_room_for_the_rack_made_when_the_project_is_staged() {
     let mut r = Renderer::new(Arc::new(p(3)), bank(), SR as f32);
     assert_eq!(r.struck.capacity(), 4);
     r.note_on(0, 57, 1.0);
+    live(&mut r, 1000, 0.05);
     drop(r.install(r.basis().stage(Arc::new(p(300)))));
     assert_eq!((r.struck.capacity(), r.struck.len()), (512, 1), "grown, and what was remembered moved over");
     drop(r.install(r.basis().stage(Arc::new(p(2)))));

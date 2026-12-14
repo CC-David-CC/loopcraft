@@ -107,10 +107,11 @@ pub enum LeadIn {
 const MAX_VOICES: usize = 256;
 /// The most keys of a chord an arpeggio runs over.
 const MAX_CHORD: usize = 16;
-/// The most legato notes' filters that wait at once for the voices they glide into: every note
-/// of a full renderer's worth ([`MAX_VOICES`]) with all it becomes ([`MAX_EVENTS`]). Only those
-/// due in the stretch wait there for what a note becomes on a mono channel with portamento
-/// ([`Waiting`]); past the limit the one due last makes way for an earlier one.
+/// The most legato notes' glides and filters and slide notes' glides that wait at once for the
+/// voices they take over ([`Handoff`]): every note of a full renderer's worth ([`MAX_VOICES`])
+/// with all it becomes ([`MAX_EVENTS`]). Only those due in the stretch wait there for what a
+/// note becomes on a channel with portamento ([`Waiting`]); past the limit (no song a person
+/// writes) the one due last makes way for an earlier one.
 const MAX_HANDOFFS: usize = MAX_VOICES * MAX_EVENTS;
 /// The most notes a note becomes that wait at once for their frames ([`Waiting`]): a full
 /// renderer's worth ([`MAX_VOICES`]) of notes with all each becomes ([`MAX_EVENTS`]). Past
@@ -288,19 +289,25 @@ fn queue_handoff(queue: &mut Vec<Handoff>, room: usize, handoff: Handoff) {
     queue.insert(place, handoff);
 }
 
-/// A legato note's filter shifts (cutoff, resonance), waiting for the frame of the renderer's
-/// clock (`at`) at which they take over the voice (`voice`, its [`Voice::id`]) it glides into.
+/// What waits for the frame of the renderer's clock (`at`) at which it takes over a voice
+/// (`voice`, its [`Voice::id`]): a legato note's filter shifts (cutoff, resonance) and its glide
+/// (semitones from the voice's key, frames), or a slide note's glide. Each is made in the order
+/// of the frames, however many fall in a block. `note`: the glide is to a note the channel now
+/// plays ([`Struck`]).
 #[derive(Clone, Copy)]
 struct Handoff {
     voice: u64,
     at: u64,
-    shift: (f32, f32),
+    shift: Option<(f32, f32)>,
+    glide: Option<(f32, f64)>,
+    note: bool,
 }
+
 /// What a channel last played, for a portamento note ([`loopcraft_project::Note::porta`]) to glide
 /// in from: the channel's [`Channel::id`], the frame of the renderer's clock its last notes
 /// started at, the pitch of the last of them and that of the last note before that frame (NaN
-/// for none). On a channel with portamento every note starts in the order of its frame
-/// ([`waits`]), so the note before is the one that sounded before; the notes of a chord all
+/// for none). A note is kept in mind as it sounds, at its first frame (a legato note at the
+/// frame its glide starts), so what never sounds is never glided from; the notes of a chord all
 /// glide in from the note before the chord.
 #[derive(Clone, Copy)]
 struct Struck {
@@ -310,38 +317,39 @@ struct Struck {
     before: f32,
 }
 
+/// The pitch (semitones) a portamento note of channel `channel` that starts at `frame` of the
+/// renderer's clock glides in from, in `struck`: NaN for none.
+fn glided_from(struck: &[Struck], channel: u32, frame: u64) -> f32 {
+    match struck.iter().find(|s| s.channel == channel) {
+        Some(s) if s.frame < frame => s.pitch,
+        Some(s) if s.frame == frame => s.before,
+        _ => f32::NAN,
+    }
+}
+
 /// Keeps in mind in `struck` that channel `channel` plays `pitch` (semitones, MIDI key and fine)
-/// from frame `frame` of the renderer's clock, and answers the pitch a portamento note there
-/// glides in from (NaN for none). A note that starts before the last one kept in mind (on a
-/// channel without portamento, whose notes start as they are scheduled) is not kept. There is
-/// room for every channel of the rack, made when a project is staged; past that the channel that
-/// played longest ago makes way. Nothing is allocated.
-fn strike(struck: &mut Vec<Struck>, channel: u32, frame: u64, pitch: f32) -> f32 {
+/// from frame `frame` of the renderer's clock. A note that started before the last one kept in
+/// mind changes nothing. There is room for every channel of the rack, made when a project is
+/// staged; past that the channel that played longest ago makes way. Nothing is allocated.
+fn remember(struck: &mut Vec<Struck>, channel: u32, frame: u64, pitch: f32) {
     let fresh = Struck { channel, frame, pitch, before: f32::NAN };
     let at = match struck.iter().position(|s| s.channel == channel) {
         Some(at) => at,
-        None if struck.len() < struck.capacity() => {
-            struck.push(fresh);
-            return f32::NAN;
-        }
+        None if struck.len() < struck.capacity() => return struck.push(fresh),
         None => match struck.iter().enumerate().min_by_key(|(_, s)| s.frame) {
             Some((at, _)) => at,
-            None => return f32::NAN,
+            None => return,
         },
     };
-    let Some(s) = struck.get_mut(at) else { return f32::NAN };
+    let Some(s) = struck.get_mut(at) else { return };
     if s.channel != channel {
         *s = fresh;
-        return f32::NAN;
-    }
-    if frame > s.frame {
-        (s.frame, s.before) = (frame, s.pitch);
-    }
-    if frame >= s.frame {
+    } else if frame >= s.frame {
+        if frame > s.frame {
+            (s.frame, s.before) = (frame, s.pitch);
+        }
         s.pitch = pitch;
-        return s.before;
     }
-    f32::NAN
 }
 
 /// The most metronome clicks room is kept for: more than sound together at any tempo and block.
@@ -1221,8 +1229,8 @@ impl Renderer {
     /// off: on a mono channel the note before it (which, still held and with portamento set,
     /// glides to the new key instead), the notes of the channels its cut group cuts, and the
     /// oldest held note of a channel at its polyphony limit. A portamento note (`e.porta`) that
-    /// starts a voice of its own starts at the pitch its channel played before it ([`Struck`])
-    /// and glides to its own over the channel's porta time.
+    /// starts a voice of its own starts, at its first frame, at the pitch its channel played
+    /// before it ([`Struck`]) and glides to its own over the channel's porta time.
     /// Keeps `new` for the Envelope Controllers, as many of a kind (built-in instruments' notes,
     /// hosted ones') as there is room for voices or queued notes of that kind, and the notes of one
     /// kind never push out the other's. Hosted notes are kept as their queue keeps them: when it
@@ -1293,9 +1301,6 @@ impl Renderer {
         self.keep_gate(new);
         let s = &ch.settings;
         let frames = f64::from(s.porta()) / 1000.0 * f64::from(self.sample_rate);
-        // A portamento note starts where the channel's note before it was, and glides to its own pitch.
-        let before = strike(&mut self.struck, ch.id, self.elapsed + at as u64, f32::from(e.key) + e.fine);
-        let glide_in = Some(before).filter(|from| e.porta && from.is_finite() && s.porta() > 0.0);
         let held = |v: &&mut Voice| v.channel == e.channel && v.held_at(at);
         if s.mono()
             && s.porta() > 0.0
@@ -1307,11 +1312,12 @@ impl Renderer {
                 g.voiced = false;
             }
             v.cue = self.gate_seq;
-            v.legato(at, f32::from(e.key) + e.fine - f32::from(v.key), frames, gate, played);
+            v.legato(at, gate, played);
             // A cut already waiting for the voice ends the new note there too.
             voice_gate(&mut self.gates, v);
-            // Its filter waits for its frame, after those due by then: of two at one frame the later wins.
-            let handoff = Handoff { voice: v.id, at: self.elapsed + at as u64, shift: (e.cutoff, e.resonance) };
+            // Its glide and filter wait for its frame, after those due by then: of two at one frame the later wins.
+            let glide = Some((f32::from(e.key) + e.fine - f32::from(v.key), frames));
+            let handoff = Handoff { voice: v.id, at: self.elapsed + at as u64, shift: Some((e.cutoff, e.resonance)), glide, note: true };
             queue_handoff(&mut self.handoffs, MAX_HANDOFFS, handoff);
             return;
         }
@@ -1334,14 +1340,13 @@ impl Renderer {
         }
         let cue = self.gate_seq;
         if let Some(v) = self.spawn(channels, e.channel, e.key, e.vel, e.pan, at, gate, 0.0, None) {
-            match glide_in {
-                Some(from) => {
-                    v.start_from(from - f32::from(e.key));
-                    v.glide(at, e.fine, frames);
-                }
-                None if e.fine != 0.0 => v.tune(e.fine),
-                None => {}
+            if e.fine != 0.0 {
+                v.tune(e.fine);
             }
+            // At its first frame it notes its pitch for the portamento notes after it; a
+            // portamento note there finds the note before it, to glide in from ([`Struck`]).
+            v.onset = true;
+            v.porta_in = (e.porta && s.porta() > 0.0).then_some(frames);
             if (e.cutoff, e.resonance) != (0.0, 0.0) {
                 v.shift_filter(ch, e.cutoff, e.resonance);
             }
@@ -1529,8 +1534,11 @@ impl Renderer {
         self.play_later(channels, self.elapsed + delay(t1) as u64);
         // Once every note of this stretch has its voice, so a slide also bends the ones it starts with.
         for &(ch, at, key, frames) in &slides {
+            // Its glide waits for its frame, as a legato note's does ([`Handoff`]).
             for v in self.voices.iter_mut().filter(|v| v.channel == ch && v.held_at(at)) {
-                v.glide(at, key - f32::from(v.key), frames);
+                let glide = Some((key - f32::from(v.key), frames));
+                let handoff = Handoff { voice: v.id, at: self.elapsed + at as u64, shift: None, glide, note: false };
+                queue_handoff(&mut self.handoffs, MAX_HANDOFFS, handoff);
             }
         }
         (self.mix.spans, self.mix.slides) = (spans, slides);
@@ -1856,7 +1864,7 @@ impl Renderer {
         let (from, to) = (self.pitch, live.master_ratio());
         let glide = (to - from) / frames.max(1) as f32;
         self.pitch = to;
-        let (bufs, spare, bends, gates) = (&mut self.mix.bufs, &mut self.spare, &self.bends, &mut self.gates);
+        let (bufs, spare, bends, gates, struck) = (&mut self.mix.bufs, &mut self.spare, &self.bends, &mut self.gates, &mut self.struck);
         // The legato notes' filters that take over in this block.
         let clock = self.elapsed;
         let due = self.handoffs.partition_point(|h| h.at < clock + frames as u64);
@@ -1873,12 +1881,28 @@ impl Renderer {
                 let [l, r] = bufs.get_mut(if ch.insert < inserts { ch.insert } else { 0 })?;
                 let start = v.delay.min(frames);
                 v.delay -= start;
+                // A note sounding for the first time: what its channel played before it is what a
+                // portamento note glides in from, and from here on it is this note.
+                if v.onset && v.delay == 0 && start < frames {
+                    v.onset = false;
+                    let (at, pitch) = (clock + start as u64, v.pitch());
+                    v.glide_in(glided_from(struck, ch.id, at));
+                    remember(struck, ch.id, at, pitch);
+                }
                 // The channel's pitch wheel glides across the block as the master pitch does.
                 let [bent, bending] = bends.get(v.channel).copied().unwrap_or([1.0; 2]);
                 let bend_glide = (bending - bent) / frames.max(1) as f32;
                 for (i, (l, r)) in l.iter_mut().zip(r.iter_mut()).enumerate().skip(start) {
                     while let Some(h) = mine.next_if(|h| h.at <= clock + i as u64) {
-                        v.hand_over(ch, h.shift);
+                        if let Some(shift) = h.shift {
+                            v.hand_over(ch, shift);
+                        }
+                        if let Some((semis, glide_frames)) = h.glide {
+                            v.glide(0, semis, glide_frames);
+                            if h.note {
+                                remember(struck, ch.id, h.at, f32::from(v.key) + semis);
+                            }
+                        }
                     }
                     // (Standing still, `glide` is 0 and this is `from` to the bit.)
                     let (a, b) = v.next_at((from + glide * i as f32) * (bent + bend_glide * i as f32))?;
