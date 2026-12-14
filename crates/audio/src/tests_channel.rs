@@ -465,18 +465,40 @@ fn many_slides_in_one_block_each_take_over_at_their_frame() {
 
 #[test]
 fn a_note_played_while_porta_was_off_is_glided_from_when_it_sounds() {
-    // C5 echoes a second later, scheduled while the channel has no porta time; the porta time is
-    // set before A3 (flagged, at 0.5 s), which glides in from C5, not from the echo still to come.
-    let off = project(vec![(tone(&[("echoes", 1.0), ("echo_time", 10.0)]), vec![at(0, 2, 72), Note { porta: true, ..at(4, 4, 57) }])]);
+    // C5 echoes at 0.75 s, its voice made while the channel has no porta time; the porta time is
+    // set at 0.2 s, before A3 (flagged, at 0.625 s), which glides in from C5, not from the echo
+    // still to come. In blocks of 4800 frames A3 and the echo start in one, in blocks of 1000 in two.
+    let off = project(vec![(tone(&[("echoes", 1.0), ("echo_time", 9.0)]), vec![at(0, 2, 72), Note { porta: true, ..at(5, 1, 57) }])]);
     let mut on = off.clone();
-    assert!(on.channels[0].settings.set("porta", 250.0));
-    let mut r = Renderer::new(Arc::new(off), bank(), SR as f32);
+    assert!(on.channels[0].settings.set("porta", 100.0));
+    let heard = [4800, 1000].map(|frames| {
+        let mut r = Renderer::new(Arc::new(off.clone()), bank(), SR as f32);
+        r.play();
+        let mut heard = live(&mut r, frames, 0.2);
+        drop(r.install(r.basis().stage(Arc::new(on.clone()))));
+        heard.channels[0].extend(live(&mut r, frames, 0.6).channels[0].iter());
+        heard
+    });
+    for out in &heard {
+        let falling = [hz(out, 0.63, 0.67), hz(out, 0.68, 0.72)];
+        assert!(520.0 > falling[0] && falling[0] > falling[1] && falling[1] > 225.0, "down from C5: {falling:?}");
+    }
+    let [one, two] = [&heard[0], &heard[1]].map(|out| hz(out, 0.63, 0.67));
+    assert!((one / two - 1.0).abs() < 0.01, "{one} {two}");
+}
+
+#[test]
+fn a_plucked_string_glides_in_from_no_further_above_than_any_glide_takes_it() {
+    // G9 then a flagged C-1: a string started ten octaves up would take a thousand steps a frame.
+    let mut plucked = tone(&[("porta", 250.0)]);
+    plucked.plugin = Plugin::new(PluginKind::Pluck);
+    let p = project(vec![(plucked, vec![at(0, 1, 127), Note { porta: true, ..at(2, 8, 0) }])]);
+    let mut r = Renderer::new(Arc::new(p), bank(), SR as f32);
     r.play();
-    let mut heard = live(&mut r, 1000, 0.25);
-    drop(r.install(r.basis().stage(Arc::new(on))));
-    heard.channels[0].extend(live(&mut r, 1000, 0.75).channels[0].iter());
-    let falling = [hz(&heard, 0.5, 0.6), hz(&heard, 0.62, 0.72)];
-    assert!(520.0 > falling[0] && falling[0] > falling[1] && falling[1] > 225.0, "down from C5: {falling:?}");
+    // 50 ms into its glide down: from G9 itself it would still be some hundred semitones up.
+    live(&mut r, 1200, 0.3);
+    let low = r.voices.iter().find(|v| v.key == 0).map(|v| v.pitch());
+    assert!(low.is_some_and(|pitch| 30.0 < pitch && pitch <= 48.0), "from four octaves above its key at most: {low:?}");
 }
 
 #[test]

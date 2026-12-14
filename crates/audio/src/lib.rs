@@ -1826,6 +1826,39 @@ impl Renderer {
     /// Renders the block of `project` as `live` has its channels, mixer and tempo (the project
     /// itself, or its copy with automation written in). Answers how many effect chains had to be
     /// made here, for want of having been staged.
+    /// The notes that start in the block of `frames` from frame `clock` of the renderer's clock,
+    /// and the legato notes that take over a voice in it (in `self.handoffs[..due]`), in the order
+    /// of their frames whichever voices play them: each is kept in mind as what its channel plays
+    /// from there, and a portamento note there first finds the note before it to glide in from
+    /// ([`Struck`]). Of notes at one frame, those started first go first. Nothing is allocated.
+    fn onsets(&mut self, channels: &[Channel], clock: u64, frames: usize, due: usize) {
+        let mut legato = 0;
+        loop {
+            let first = self.voices.iter().enumerate().filter(|(_, v)| v.onset && v.delay < frames).min_by_key(|(i, v)| (v.delay, *i));
+            let first = first.map(|(i, v)| (clock + v.delay as u64, i));
+            let taken = self.handoffs.get(legato..due).and_then(|hs| hs.iter().position(|h| h.note)).map(|p| legato + p);
+            let handoff = taken.and_then(|p| self.handoffs.get(p)).copied();
+            if let Some((at, i)) = first.filter(|(at, _)| handoff.is_none_or(|h| *at <= h.at)) {
+                let Some(v) = self.voices.get_mut(i) else { return };
+                v.onset = false;
+                let Some(ch) = channels.get(v.channel) else { continue };
+                let pitch = v.pitch();
+                v.glide_in(glided_from(&self.struck, ch.id, at));
+                remember(&mut self.struck, ch.id, at, pitch);
+            } else if let Some(h) = handoff {
+                legato = taken.map_or(due, |p| p + 1);
+                let v = self.voices.iter().find(|v| v.id == h.voice);
+                if let (Some(v), Some((semis, _))) = (v, h.glide)
+                    && let Some(ch) = channels.get(v.channel)
+                {
+                    remember(&mut self.struck, ch.id, h.at, f32::from(v.key) + semis);
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
     fn block(&mut self, out: &mut [f32], project: &Project, live: &Project) -> u32 {
         let frames = out.len() / 2;
         let inserts = project.mixer.len().max(1);
@@ -1864,10 +1897,11 @@ impl Renderer {
         let (from, to) = (self.pitch, live.master_ratio());
         let glide = (to - from) / frames.max(1) as f32;
         self.pitch = to;
-        let (bufs, spare, bends, gates, struck) = (&mut self.mix.bufs, &mut self.spare, &self.bends, &mut self.gates, &mut self.struck);
-        // The legato notes' filters that take over in this block.
+        // The legato notes' glides and filters and the slides that take over in this block.
         let clock = self.elapsed;
         let due = self.handoffs.partition_point(|h| h.at < clock + frames as u64);
+        self.onsets(channels, clock, frames, due);
+        let (bufs, spare, bends, gates) = (&mut self.mix.bufs, &mut self.spare, &self.bends, &mut self.gates);
         let handoffs = self.handoffs.get(..due).unwrap_or_default();
         self.voices.retain_mut(|v| {
             let id = v.id;
@@ -1881,14 +1915,6 @@ impl Renderer {
                 let [l, r] = bufs.get_mut(if ch.insert < inserts { ch.insert } else { 0 })?;
                 let start = v.delay.min(frames);
                 v.delay -= start;
-                // A note sounding for the first time: what its channel played before it is what a
-                // portamento note glides in from, and from here on it is this note.
-                if v.onset && v.delay == 0 && start < frames {
-                    v.onset = false;
-                    let (at, pitch) = (clock + start as u64, v.pitch());
-                    v.glide_in(glided_from(struck, ch.id, at));
-                    remember(struck, ch.id, at, pitch);
-                }
                 // The channel's pitch wheel glides across the block as the master pitch does.
                 let [bent, bending] = bends.get(v.channel).copied().unwrap_or([1.0; 2]);
                 let bend_glide = (bending - bent) / frames.max(1) as f32;
@@ -1899,9 +1925,6 @@ impl Renderer {
                         }
                         if let Some((semis, glide_frames)) = h.glide {
                             v.glide(0, semis, glide_frames);
-                            if h.note {
-                                remember(struck, ch.id, h.at, f32::from(v.key) + semis);
-                            }
                         }
                     }
                     // (Standing still, `glide` is 0 and this is `from` to the bit.)

@@ -1059,11 +1059,14 @@ impl Voice {
 
     /// At its first frame, the voice of a portamento note ([`Voice::porta_in`]) starts at `from`
     /// (semitones; none when not finite), as far as the whole keyboard lies from its key
-    /// ([`MAX_GLIDE_IN`]), and glides to the pitch it was given.
+    /// ([`MAX_GLIDE_IN`]), and glides to the pitch it was given. A plucked string, whose work a
+    /// frame grows with how far above its key it plays, starts no further above it than any
+    /// other glide takes it ([`MAX_BEND`]).
     pub fn glide_in(&mut self, from: f32) {
         let Some(frames) = self.porta_in.take().filter(|_| from.is_finite()) else { return };
         let to = self.bend;
-        self.bend = (from - f32::from(self.key)).clamp(-MAX_GLIDE_IN, MAX_GLIDE_IN);
+        let above = if matches!(self.src, Source::Pluck { .. }) { MAX_BEND } else { MAX_GLIDE_IN };
+        self.bend = (from - f32::from(self.key)).clamp(-MAX_GLIDE_IN, above);
         self.ratio = key_ratio(self.bend);
         self.glide(self.delay, to, frames);
     }
@@ -1295,7 +1298,7 @@ impl Source {
                 filter.0.process(x, filter.1, filter.2).0
             }
             Source::Pluck { line, idx, feedback, damp, rate, last, phase, out } => {
-                // The string takes `bend` steps a frame (at most 2^(MAX_BEND/12) times the master pitch, or the top of the keyboard's for a portamento note's start); the output is
+                // The string takes `bend` steps a frame (at most 2^(MAX_BEND/12) times the master pitch, a portamento note's start included: [`Voice::glide_in`]); the output is
                 // read between its last two.
                 let n = line.len();
                 *phase += bend * *rate;
