@@ -1,7 +1,7 @@
 //! Slicer commands: a sliced sample laid out as notes, one per slice where the slice sits in the
 //! sample, so a chopped loop first plays back as itself and can then be rearranged.
 
-use loopcraft_audio::{slices, ticks_to_secs};
+use loopcraft_audio::{SLICE_KEYS, slices, ticks_to_secs};
 use loopcraft_project::{MAX_TICK, Note, Plugin, PluginKind, ROOT_KEY};
 use serde_json::{Value, json};
 
@@ -11,15 +11,12 @@ use crate::{Error, Result, Session};
 pub const COMMANDS: &[Command] =
     &[cmd("slicer.toPattern", "Slices to pattern", "", "", "channel? (selected), pattern? (selected; the channel's notes in it are replaced)", to_pattern)];
 
-/// The slices that have a key: `ROOT_KEY` to the top of the keyboard.
-const KEYS: usize = 128 - ROOT_KEY as usize;
-
 impl Session {
     /// The frames (end exclusive) of every playable slice of a Slicer's sample: slice `n` is on key
     /// `ROOT_KEY + n`. Empty for another plugin, and while the sample is not loaded.
     pub fn slice_frames(&self, plugin: &Plugin) -> Vec<(usize, usize)> {
         let Some((audio, slicing)) = slices(plugin, &self.bank).filter(|_| plugin.kind == PluginKind::Slicer) else { return Vec::new() };
-        (0..KEYS).map_while(|n| slicing.bounds(audio.frames(), n)).collect()
+        (0..SLICE_KEYS).map_while(|n| slicing.bounds(audio.frames(), n)).collect()
     }
 }
 
@@ -166,6 +163,58 @@ mod tests {
         s.execute("channel.param", &json!({"param": "mode", "value": 2})).unwrap();
         assert_eq!(s.slice_frames(&s.project.channels[s.channel].plugin), transients);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markers_past_the_last_key_join_the_last_slice_so_the_keys_play_the_whole_sample() {
+        let audio = AudioBuffer { sample_rate: 8000, channels: vec![vec![0.25; 16000]] };
+        let mut s = session(&audio);
+        s.execute("channel.param", &json!({"param": "mode", "value": 2})).unwrap();
+        let cut = |s: &mut Session, markers: usize| {
+            s.add_marked_sample("loop", audio.clone(), (1..=markers).map(|n| n * 200).collect());
+            s.slice_frames(&s.project.channels[s.channel].plugin)
+        };
+        // 67 markers inside: a slice on every key, the last from the last marker to the end.
+        let all = cut(&mut s, SLICE_KEYS - 1);
+        assert_eq!((all.len(), all.last().copied()), (SLICE_KEYS, Some((67 * 200, 16000))));
+        // 68 and 70: the same 68 slices, the last running on over the markers it has no key for.
+        for markers in [SLICE_KEYS, SLICE_KEYS + 2] {
+            assert_eq!(cut(&mut s, markers), all, "{markers} markers");
+        }
+        s.execute("slicer.toPattern", &json!({})).unwrap();
+        let written = notes(&s);
+        let last = written.last().copied().unwrap();
+        assert_eq!((written.len(), last.0 + last.1, last.2), (SLICE_KEYS, 384, 127), "the pattern plays the whole sample");
+    }
+
+    #[test]
+    fn a_mode_curve_saved_before_the_markers_mode_still_picks_the_mode_it_picked() {
+        use loopcraft_project::{AutoPoint, AutomationClip, Target};
+        let audio = AudioBuffer { sample_rate: 8000, channels: vec![vec![0.25; 16000]] };
+        let mut s = session(&audio);
+        // The sample has markers: a curve that now reached the Markers mode would cut at them.
+        s.add_marked_sample("loop", audio.clone(), vec![2000, 6000]);
+        let (i, id) = (s.channel, s.project.channels[s.channel].id);
+        let target = Target::ChannelParam { channel: id, param: slicer::MODE };
+        let point = |tick, value| AutoPoint { tick, value, ..AutoPoint::default() };
+        let mut old = (*s.project).clone();
+        old.version = 3;
+        old.automation.push(AutomationClip { target: target.clone(), points: vec![point(0, 0.25), point(96, 1.0)], ..AutomationClip::default() });
+        old.automation.push(AutomationClip { target: Target::ChannelVolume { channel: id }, points: vec![point(0, 0.25)], ..AutomationClip::default() });
+        let said = old.sanitise();
+        assert!(said.iter().any(|what| what.contains("Slicer's mode")), "{said:?}");
+        assert_eq!(old.automation[1].points[0].value, 0.25, "what drives anything else is left alone");
+        let cuts = |tick: f64| {
+            let mut p = old.clone();
+            p.apply_automation(&target, old.automation[0].value_at(tick, p.tempo).unwrap());
+            s.slice_frames(&p.channels[i].plugin)
+        };
+        // A quarter of the way up was Equal parts; the top was Transients (none in this flat sample).
+        assert_eq!(cuts(0.0).len(), 16);
+        assert_eq!(cuts(96.0), [(0, 16000)]);
+        // Saved again, it is read as it is: nothing is halved twice.
+        let mut again: loopcraft_project::Project = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(again.sanitise().is_empty() && again.automation[0].points[1].value == 0.5);
     }
 
     #[test]

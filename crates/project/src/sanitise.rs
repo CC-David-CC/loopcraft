@@ -14,7 +14,7 @@ use crate::{
 
 /// The file format this build writes. A file from a later one loads with a warning: what this
 /// build does not know of it is left out.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// The last tick anything lies at or lasts for: half the range, so a start plus a length never overflows.
 pub const MAX_TICK: Tick = u32::MAX / 2;
 /// Arrangements a project holds at most.
@@ -274,6 +274,23 @@ impl Project {
             };
             let moved = self.automation.iter_mut().map(|clip| &mut clip.target).chain(self.controllers.iter_mut().map(|link| &mut link.target)).map(by_place);
             r.say("what drove a send by its place among the sends now names the track the send goes to", moved.sum());
+        }
+        if self.version < 4 {
+            // Format 3's Slicer had two modes, Equal parts and Transients; a third (Markers) has
+            // since doubled the range its mode's curves span. Halved, they set what they set before.
+            let slicers: BTreeSet<u32> = self.channels.iter().filter(|c| c.plugin.kind == PluginKind::Slicer).map(|c| c.id).collect();
+            let mode =
+                |target: &Target| matches!(*target, Target::ChannelParam { channel, param } if param == crate::slicer::MODE && slicers.contains(&channel));
+            let mut halved = 0;
+            for clip in self.automation.iter_mut().filter(|clip| mode(&clip.target)) {
+                clip.points.iter_mut().for_each(|point| point.value *= 0.5);
+                // An LFO that adds to the curve swings over a share of the range; one that multiplies, over a share of the curve.
+                if !clip.lfo.multiply {
+                    clip.lfo.depth *= 0.5;
+                }
+                halved += 1;
+            }
+            r.say("an automation clip of a Slicer's mode was rescaled to the mode's three choices, to keep the choices it made", halved);
         }
         self.version = VERSION;
         r.float(&mut self.tempo, TEMPO_RANGE, 130.0, "the tempo was out of its range and was brought into it");

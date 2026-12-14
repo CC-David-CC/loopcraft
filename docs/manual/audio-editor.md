@@ -30,7 +30,8 @@ on a pad in a Drum Pads window, or with **Edit sample…** in an audio clip's me
 - **To slicer** (`audio.markersToSlicer`) makes a Slicer channel that starts a slice at each marker.
   The sample as you hear it (with the edits and the gain envelope) is written as a new file,
   `<name> slices <n>.wav`, with the markers in it as cue points, and the Slicer plays it in Markers
-  mode. The edits stay in the editor, not yet applied. **To pads** makes a Drum
+  mode. The edits stay in the editor, not yet applied. A Slicer has 68 keys (C5 up), so it takes
+  67 markers inside the sample at most; with more it says so and writes nothing. **To pads** makes a Drum
   Pads kit of the stretches between the markers instead.
 
 ![The audio editor showing the spectrum over time of the demo song](images/audio-editor-spectrogram.png)

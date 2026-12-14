@@ -322,6 +322,26 @@ fn markers_make_a_slicer_on_a_file_that_keeps_them() {
 }
 
 #[test]
+fn no_more_markers_go_to_a_slicer_than_it_has_keys_for() {
+    let (mut s, dir, _) = session("slicer-keys");
+    let keys = loopcraft_audio::SLICE_KEYS;
+    for n in 1..=keys {
+        run(&mut s, "audio.marker", json!({"at": n * 100}));
+    }
+    // One marker too many is refused before any file is written.
+    let (before, refused) = (s.project.clone(), s.execute("audio.markersToSlicer", &json!({})));
+    assert!(matches!(&refused, Err(crate::Error::BadParam(m)) if m.contains("68 slices at most")), "{refused:?}");
+    assert!(std::sync::Arc::ptr_eq(&before, &s.project) && files(&dir) == 0);
+    // As many as there are keys for: a slice on every key, the last to the end.
+    run(&mut s, "audio.marker", json!({"remove": keys - 1}));
+    let made = run(&mut s, "audio.markersToSlicer", json!({}));
+    let slicer = &s.project.channels[made["channel"].as_u64().unwrap() as usize].plugin;
+    let frames = s.slice_frames(slicer);
+    assert_eq!((made["slices"].as_u64(), frames.last().copied()), (Some(keys as u64), Some(((keys - 1) * 100, 8000))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_tempo_of_a_loop_is_found_and_set_as_the_samplers_and_a_selection_is_measured() {
     let (mut s, dir, i) = session("tempo");
     // Four seconds at 8 kHz of clicks at 120 BPM, a weaker one between.

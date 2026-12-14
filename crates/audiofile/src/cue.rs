@@ -36,8 +36,8 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 
 /// The frames the cue points of a WAV file mark, in order and each once. Empty for a file without
 /// any, and for one that is not a RIFF/WAVE file; a cue chunk cut short keeps the points it holds
-/// whole. A point whose sample offset is 0 is taken at its playlist position, which some writers
-/// fill in instead.
+/// whole. A point's frame is its sample offset (0 too); its playlist position is a place in the
+/// order a playlist plays the file in, not in the audio, and is not read.
 pub fn wav_markers(bytes: &[u8]) -> Vec<usize> {
     let mut frames: Vec<usize> = chunks(bytes)
         .filter(|(id, _)| *id == b"cue ")
@@ -45,11 +45,7 @@ pub fn wav_markers(bytes: &[u8]) -> Vec<usize> {
             let count = u32_at(body, 0).map_or(0, |n| n as usize);
             body.get(4..).unwrap_or_default().chunks_exact(POINT).take(count)
         })
-        .filter_map(|point| {
-            let offset = u32_at(point, 20)?;
-            let frame = if offset == 0 { u32_at(point, 4)? } else { offset };
-            usize::try_from(frame).ok()
-        })
+        .filter_map(|point| usize::try_from(u32_at(point, 20)?).ok())
         .take(MAX_CUES)
         .collect();
     frames.sort_unstable();
@@ -109,15 +105,27 @@ mod tests {
         assert!(wav_markers(&wav()).is_empty(), "a file without a cue chunk has no markers");
     }
 
+    /// A file put together field by field from the specification, not by [`mark_wav`]: 8000 frames
+    /// of 16-bit mono silence, then a cue chunk whose points (id, playlist position, chunk, chunk
+    /// start, block start, sample offset) have positions that differ from their offsets.
+    fn authored(points: &[(u32, u32, u32)]) -> Vec<u8> {
+        let le = |n: u32| n.to_le_bytes();
+        let fmt = [&1u16.to_le_bytes()[..], &1u16.to_le_bytes(), &le(8000), &le(16000), &2u16.to_le_bytes(), &16u16.to_le_bytes()].concat();
+        let cue: Vec<u8> = le(points.len() as u32)
+            .into_iter()
+            .chain(points.iter().flat_map(|&(id, position, offset)| [le(id), le(position), *b"data", le(0), le(0), le(offset)].concat()))
+            .collect();
+        let body = [&b"WAVE"[..], b"fmt ", &le(16), &fmt, b"data", &le(16000), &[0; 16000], b"cue ", &le(cue.len() as u32), &cue].concat();
+        [&b"RIFF"[..], &le(body.len() as u32), &body].concat()
+    }
+
     #[test]
-    fn a_point_with_no_sample_offset_is_taken_at_its_position_and_doubles_count_once() {
-        let mut file = mark_wav(wav(), &[100, 300]);
-        // The second point: its sample offset cleared, its position left; then a doubled point.
-        let points = file.len() - 2 * POINT;
-        file[points + POINT + 20..points + 2 * POINT].fill(0);
-        assert_eq!(wav_markers(&file), [100, 300]);
-        let doubled = mark_wav(wav(), &[100, 100, 100]);
-        assert_eq!(wav_markers(&doubled), [100]);
+    fn the_sample_offset_is_the_frame_even_at_zero_and_doubles_count_once() {
+        // Ids out of order, playlist positions that are no frames of the audio, a point at frame 0.
+        let file = authored(&[(7, 3, 6000), (2, 5000, 0), (9, 1, 2000), (4, 2, 2000)]);
+        assert_eq!(decode(file.clone(), Some("wav")).unwrap().frames(), 8000, "the fixture is a WAV file");
+        assert_eq!(wav_markers(&file), [0, 2000, 6000]);
+        assert_eq!(wav_markers(&mark_wav(wav(), &[100, 100, 100])), [100]);
     }
 
     #[test]

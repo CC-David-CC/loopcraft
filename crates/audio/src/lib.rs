@@ -51,7 +51,7 @@ pub use realtime::{Basis, Callback, Snapshot, Staged};
 /// How many levels a spectrum analyser reports ([`Renderer::spectrum`], [`Snapshot::spectra`]).
 pub const SPECTRUM_BINS: usize = analyser::SIZE / 2;
 use realtime::{Live, Scratch};
-pub use slicer::slices;
+pub use slicer::{SLICE_KEYS, slices};
 pub use stretch::Stretched;
 use voice::{Spare, Voice};
 

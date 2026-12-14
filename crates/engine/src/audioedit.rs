@@ -971,6 +971,11 @@ fn markers_to_slicer(s: &mut Session, _: &Value) -> Result<Value> {
     if markers.is_empty() {
         return Err(Error::BadParam("mark the sample first: a slice starts at each marker inside it".into()));
     }
+    // A slice for each key the Slicer has: more would leave the last ones unplayed.
+    if markers.len() >= loopcraft_audio::SLICE_KEYS {
+        let most = loopcraft_audio::SLICE_KEYS - 1;
+        return Err(Error::BadParam(format!("a Slicer plays {} slices at most: keep {most} markers inside the sample, not {}", most + 1, markers.len())));
+    }
     let stem = edit_stem(file_at(s, i, editor.pad).unwrap_or("")).to_string();
     crate::commands::room_in_rack(s, 1)?;
     let path = s.keep_marked_wav(&audio, &markers, |n| format!("{stem} slices {n}.wav"))?;
