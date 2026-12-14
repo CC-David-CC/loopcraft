@@ -114,6 +114,12 @@ the band that is passed on; **Hiss** and **Crackle** add the noise of the medium
 knob for wear: it adds to all of them and narrows the band. A little on one track (the keys of the
 demo song Rainy Window) does more than a lot on the master.
 
+The hiss and the crackle are the sound of the tape or record running, so in the mixer they play
+along with the song: they come in as you press play and stop when you stop, and with the transport
+stopped only the wear on what comes in is heard (to audition them, play the song or pattern). A
+Lo-Fi with smart disable on wakes as the song starts, even on a track nothing plays into. Applied to
+a selection in the audio editor, the tape runs for the whole render: the hiss and crackle are there.
+
 ![The Lo-Fi window: wow, flutter, saturation and bandwidth above hiss, crackle, age and mix](images/effect-lo-fi.png)
 
 ## Movement

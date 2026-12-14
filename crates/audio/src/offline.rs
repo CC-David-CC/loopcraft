@@ -86,6 +86,7 @@ impl FxRender {
                 (*l, *r) = (side(0, self.fed + i).unwrap_or(0.0), side(1, self.fed + i).unwrap_or(0.0));
             }
             let (l, r) = (&mut l[..n], &mut r[..n]);
+            // The song's clock stands still, but nothing is stopped: a Lo-Fi's tape runs ([`Song::stopped`]).
             self.chain.process_at(&self.slots, l, r, &key, &self.impulses, &self.hosts, sr, self.tempo, Song::default());
             let cut = self.late.min(n);
             self.late -= cut;
@@ -275,7 +276,7 @@ impl Offline {
 
 #[cfg(test)]
 mod tests {
-    use loopcraft_project::{Plugin, PluginKind, maximizer};
+    use loopcraft_project::{Plugin, PluginKind, lofi, maximizer};
 
     use super::*;
 
@@ -307,6 +308,18 @@ mod tests {
         let out = render.run();
         let loudest = out.channels[0].iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
         assert_eq!((out.channels.len(), out.frames(), loudest), (1, 4000, 1000));
+    }
+
+    #[test]
+    fn a_lofi_applied_to_a_selection_hisses_and_crackles() {
+        // The song stands still, but the tape a selection is rendered through runs: its noise is there.
+        let mut lofi = slot(PluginKind::LoFi);
+        lofi.plugin.set(lofi::HISS, 1.0);
+        lofi.plugin.set(lofi::CRACKLE, 1.0);
+        let silence = AudioBuffer { sample_rate: 8000, channels: vec![vec![0.0; 8000]; 2] };
+        let out = FxRender::new(vec![lofi], silence, 0.0, 120.0, &SampleBank::new()).run();
+        let rms = (out.channels[0].iter().map(|s| s * s).sum::<f32>() / out.channels[0].len() as f32).sqrt();
+        assert!(out.frames() == 8000 && rms > 0.005, "{rms}");
     }
 
     #[test]

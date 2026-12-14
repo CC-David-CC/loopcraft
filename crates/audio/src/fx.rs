@@ -400,8 +400,10 @@ impl FxChain {
             // Smart disable: silence in and, for long enough, silence out is passed through as it
             // is, and the first block with sound in it is processed whole. The effect's memory
             // stays as it was (a free-running LFO stands still meanwhile).
+            // A Lo-Fi with hiss or crackle sounds on its own while the song runs: it wakes as the
+            // song starts, whatever comes in.
             if slot.smart_disable {
-                if !silent(l, r) {
+                if !silent(l, r) || (kind == PluginKind::LoFi && crate::lofi::LoFi::sounds(&slot.plugin, &song)) {
                     *quiet = 0;
                 } else if *quiet >= sleep_after(slot, sr) {
                     continue;

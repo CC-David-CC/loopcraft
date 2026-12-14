@@ -27,14 +27,14 @@ const BAR: usize = 88200;
 
 /// `left` and `right` through one effect at 44.1 kHz and 120 BPM in blocks of `block` frames: the
 /// effect is the one `plugin_at` gives for the block that starts at a frame, `key` is on its
-/// sidechain bus, and the song runs from its start at `tps` ticks a frame (0: it stands still).
+/// sidechain bus, and the song runs from its start at `tps` ticks a frame (0: it stands still, stopped).
 fn chain_run(plugin_at: impl Fn(usize) -> Plugin, [left, right]: [&[f32]; 2], key: Option<&[f32]>, tps: f64, block: usize) -> ([Vec<f32>; 2], fx::FxChain) {
     let (mut l, mut r) = (left.to_vec(), right.to_vec());
     let (mut chain, mut at) = (fx::FxChain::default(), 0);
     for (l, r) in l.chunks_mut(block).zip(r.chunks_mut(block)) {
         let effects = [EffectSlot { plugin: plugin_at(at), ..EffectSlot::default() }];
         let bus = key.map_or_else(|| vec![0.0; l.len()], |key| key[at..at + l.len()].to_vec());
-        let song = Song { pos: at as f64 * tps, tps, bar: 384.0 };
+        let song = Song { pos: at as f64 * tps, tps, bar: 384.0, stopped: tps == 0.0 };
         chain.process_at(&effects, l, r, &[bus.clone(), bus], &Impulses::default(), &crate::Hosts::default(), SR, 120.0, song);
         at += l.len();
     }
@@ -319,7 +319,7 @@ fn vowel_filter_peaks_at_the_formants_of_its_vowel() {
 fn lofi_wobbles_the_pitch_narrows_the_band_and_adds_as_much_hiss_as_asked() {
     // Everything off: the sound as it came.
     let clean = [(lf::WOW, 0.0), (lf::FLUTTER, 0.0), (lf::SATURATION, 0.0), (lf::BANDWIDTH, 20000.0), (lf::HISS, 0.0), (lf::CRACKLE, 0.0)];
-    let lofi = |set: &[(usize, f32)], input: &[f32]| through(plugin_with(PluginKind::LoFi, &[&clean[..], set].concat()), input);
+    let lofi = |set: &[(usize, f32)], input: &[f32]| playing(&plugin_with(PluginKind::LoFi, &[&clean[..], set].concat()), input, 512);
     let tone = sine(1000.0, 0.5, 4 * 44100);
     assert!(lofi(&[], &tone) == tone);
 
@@ -336,6 +336,13 @@ fn lofi_wobbles_the_pitch_narrows_the_band_and_adds_as_much_hiss_as_asked() {
     let hiss = |amount: f32| rms(&lofi(&[(lf::HISS, amount)], &silence));
     assert!(hiss(0.0) == 0.0 && hiss(1.0) > 0.005 && hiss(1.0) < 0.02 && (hiss(1.0) / hiss(0.5) - 2.0).abs() < 0.05, "{} {}", hiss(1.0), hiss(0.5));
     assert!((hiss(0.25) / hiss(0.5) - 0.5).abs() < 0.02);
+    // The tape runs with the song: standing still, all the wear there is makes no sound of its own.
+    let worn = plugin_with(PluginKind::LoFi, &[(lf::HISS, 1.0), (lf::CRACKLE, 1.0), (lf::AGE, 1.0)]);
+    let ([still, _], _) = chain_run(|_| worn.clone(), [&silence, &silence], None, 0.0, 512);
+    assert!(still.iter().all(|s| *s == 0.0));
+    // It comes up to speed as the song starts, in a moment and without a click.
+    let ([moving, _], _) = chain_run(|_| worn.clone(), [&silence, &silence], None, TPS, 512);
+    assert!(rms(&moving[..22050]) > 0.005 && moving[..64].iter().all(|s| s.abs() < 0.05));
     // Crackle: rare ticks, most of the time nothing; the same ones in every render.
     let crackle = lofi(&[(lf::CRACKLE, 1.0)], &vec![0.0; 4 * 44100]);
     let loud = crackle.iter().filter(|s| s.abs() > 0.01).count();
@@ -355,7 +362,7 @@ fn lofi_wobbles_the_pitch_narrows_the_band_and_adds_as_much_hiss_as_asked() {
     // (Against the middle of the band, which the saturation has made louder.)
     let ends = |x: &[f32]| [density(x, 8000.0, 10000.0), density(x, 20.0, 60.0)].map(|end| end / density(x, 500.0, 1000.0));
     assert!(ends(&aged)[0] < ends(&noise)[0] * 0.5 && ends(&aged)[1] < ends(&noise)[1] * 0.5, "{:?} {:?}", ends(&aged), ends(&noise));
-    assert!(rms(&through(plugin_with(PluginKind::LoFi, &[&clean[..], &[(lf::AGE, 1.0)]].concat()), &silence)) > 0.001, "an old tape hisses");
+    assert!(rms(&playing(&plugin_with(PluginKind::LoFi, &[&clean[..], &[(lf::AGE, 1.0)]].concat()), &silence, 512)) > 0.001, "an old tape hisses");
     // Full-scale noise at every extreme stays bounded.
     for age in [0.0, 1.0] {
         let all: Vec<(usize, f32)> = PluginKind::LoFi.params().iter().enumerate().map(|(i, d)| (i, if i == lf::AGE { age } else { d.max })).collect();
@@ -454,7 +461,7 @@ fn loudness_meter_reads_the_reference_levels_and_gates_what_is_too_quiet() {
     let mut chain = fx::FxChain::default();
     let mut pass = |audio: &[f32], tps: f64| {
         for (n, block) in audio.chunks(441).enumerate() {
-            let song = Song { pos: n as f64 * 441.0 * tps, tps, bar: 384.0 };
+            let song = Song { pos: n as f64 * 441.0 * tps, tps, bar: 384.0, stopped: tps == 0.0 };
             chain.process_at(
                 &slot,
                 &mut block.to_vec(),
@@ -827,11 +834,30 @@ fn a_song_of_the_new_kinds_is_the_same_in_every_render_and_allocates_nothing_onc
     let mut r = Renderer::new(smart, bank, 24000.0);
     let mut block = vec![0.0f32; 2 * 24000];
     (0..12).for_each(|_| r.render(&mut block));
-    // The stutter and everything on the strings' track; the lo-fi hisses on, into what comes after it.
-    assert_eq!(r.effects_asleep(), 4);
+    // Every one of them: with the song stopped, the lo-fi's tape stands still and does not hiss.
+    assert_eq!(r.effects_asleep(), 8);
     r.note_on(strings, 60, 1.0);
     r.render(&mut block);
-    assert!(r.effects_asleep() == 1 && peak(&block) > 0.01);
+    // The strings' track and the master wake; the first track's three sleep on.
+    assert!(r.effects_asleep() == 3 && peak(&block) > 0.01, "{}", r.effects_asleep());
+}
+
+#[test]
+fn a_sleeping_lofi_wakes_and_hisses_as_the_song_starts() {
+    // A Lo-Fi alone on a track nothing plays into: a layer of noise, with smart disable on.
+    let mut p = Project::default();
+    let hiss = plugin_with(PluginKind::LoFi, &[(lf::HISS, 1.0), (lf::CRACKLE, 0.0)]);
+    p.mixer[1].effects = vec![EffectSlot { plugin: hiss, smart_disable: true, ..EffectSlot::default() }];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 24000.0);
+    let mut block = vec![0.0f32; 2 * 12000];
+    (0..4).for_each(|_| r.render(&mut block));
+    assert!(r.effects_asleep() == 1 && peak(&block) == 0.0, "stopped, it sleeps: {}", r.effects_asleep());
+    r.play();
+    r.render(&mut block);
+    assert!(r.effects_asleep() == 0 && peak(&block) > 0.005, "playing, it hisses: {} {}", r.effects_asleep(), peak(&block));
+    r.stop();
+    (0..4).for_each(|_| r.render(&mut block));
+    assert!(r.effects_asleep() == 1 && peak(&block) == 0.0, "stopped again, it sleeps again");
 }
 
 /// Prints what the heavier of the new kinds cost: `cargo test --release -p loopcraft-audio batch3_cost -- --ignored --nocapture`.
@@ -857,7 +883,7 @@ fn batch3_cost() {
         let (started, mut worst) = (std::time::Instant::now(), std::time::Duration::ZERO);
         for (n, (l, r)) in l.chunks_mut(256).zip(r.chunks_mut(256)).enumerate() {
             let block = std::time::Instant::now();
-            let song = Song { pos: n as f64 * 256.0 * TPS, tps: TPS, bar: 384.0 };
+            let song = Song { pos: n as f64 * 256.0 * TPS, tps: TPS, bar: 384.0, stopped: false };
             chain.process_at(&effects, l, r, &Default::default(), &Impulses::default(), &crate::Hosts::default(), SR, 120.0, song);
             worst = worst.max(block.elapsed());
         }

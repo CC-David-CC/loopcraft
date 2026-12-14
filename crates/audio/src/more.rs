@@ -24,11 +24,15 @@ pub(crate) struct Song {
     pub tps: f64,
     /// Ticks a bar of that signature.
     pub bar: f64,
+    /// Whether the mixer plays with its transport stopped (or counting in), rather than the song
+    /// playing or a selection being rendered offline: what makes a sound of its own only while
+    /// the song runs (the Lo-Fi's hiss and crackle) is silent then.
+    pub stopped: bool,
 }
 
 impl Default for Song {
     fn default() -> Self {
-        Song { pos: 0.0, tps: 0.0, bar: f64::from(PPQ * 4) }
+        Song { pos: 0.0, tps: 0.0, bar: f64::from(PPQ * 4), stopped: false }
     }
 }
 

@@ -1192,7 +1192,12 @@ impl Renderer {
         // Where the song is as the block starts, for the effects that go by it.
         let moving = self.playing && self.lead.is_none();
         let (at, metre) = (self.pos, self.metre(self.pos));
-        let song = more::Song { pos: at - f64::from(metre.tick), tps: if moving { self.ticks_per_sample(tempo) } else { 0.0 }, bar: f64::from(metre.len) };
+        let song = more::Song {
+            pos: at - f64::from(metre.tick),
+            tps: if moving { self.ticks_per_sample(tempo) } else { 0.0 },
+            bar: f64::from(metre.len),
+            stopped: !moving,
+        };
         if self.playing {
             self.advance(channels, frames, self.ticks_per_sample(tempo));
         }
