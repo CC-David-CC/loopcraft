@@ -15,6 +15,7 @@ use clap_sys::events::{
     CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING, clap_event_note, clap_event_transport,
 };
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_plugin_state};
+use clap_sys::ext::thread_check::{CLAP_EXT_THREAD_CHECK, clap_host_thread_check};
 use clap_sys::factory::plugin_factory::{CLAP_PLUGIN_FACTORY_ID, clap_plugin_factory};
 use clap_sys::fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR};
 use clap_sys::host::clap_host;
@@ -51,15 +52,18 @@ const fn descriptor(id: &'static CStr, name: &'static CStr, features: &'static [
 static DESCRIPTORS: Sync<[clap_plugin_descriptor; 3]> =
     Sync([descriptor(c"test.synth", c"Synth", INSTRUMENT), descriptor(c"test.half", c"Half", EFFECT), descriptor(c"test.crash", c"Crash", EFFECT)]);
 
-/// A stand-in's own memory: which it is, the keys it holds and its gain.
+/// A stand-in's own memory: which it is, the keys it holds and its gain, and its host.
 struct Stand {
     plugin: clap_plugin,
+    host: *const clap_host,
     which: usize,
     held: Vec<(i16, f32)>,
     gain: f32,
 }
 
 static DESTROYED: AtomicU32 = AtomicU32::new(0);
+/// The times a stand-in was told to stop processing on a thread its host says is not the audio thread.
+static STOPPED_OFF_THREAD: AtomicU32 = AtomicU32::new(0);
 
 unsafe fn stand<'a>(plugin: *const clap_plugin) -> &'a mut Stand {
     unsafe { &mut *(*plugin).plugin_data.cast::<Stand>() }
@@ -69,6 +73,14 @@ unsafe extern "C" fn yes(_: *const clap_plugin) -> bool {
     true
 }
 unsafe extern "C" fn nothing(_: *const clap_plugin) {}
+/// Asks the host, as strict plugins do, whether this is the audio thread (CLAP: [audio-thread]).
+unsafe extern "C" fn stop_processing(plugin: *const clap_plugin) {
+    let host = unsafe { stand(plugin) }.host;
+    let check = unsafe { (*host).get_extension.map(|get| get(host, CLAP_EXT_THREAD_CHECK.as_ptr())) }.unwrap_or(ptr::null()).cast::<clap_host_thread_check>();
+    if !check.is_null() && !unsafe { (*check).is_audio_thread.is_some_and(|audio| audio(host)) } {
+        STOPPED_OFF_THREAD.fetch_add(1, Ordering::SeqCst);
+    }
+}
 unsafe extern "C" fn activate(_: *const clap_plugin, _: f64, _: u32, _: u32) -> bool {
     true
 }
@@ -155,7 +167,7 @@ unsafe extern "C" fn count(_: *const clap_plugin_factory) -> u32 {
 unsafe extern "C" fn get(_: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
     DESCRIPTORS.0.get(i as usize).map_or(ptr::null(), |d| d as *const _)
 }
-unsafe extern "C" fn create(_: *const clap_plugin_factory, _: *const clap_host, id: *const c_char) -> *const clap_plugin {
+unsafe extern "C" fn create(_: *const clap_plugin_factory, host: *const clap_host, id: *const c_char) -> *const clap_plugin {
     let id = unsafe { CStr::from_ptr(id) };
     let Some(which) = DESCRIPTORS.0.iter().position(|d| unsafe { CStr::from_ptr(d.id) } == id) else { return ptr::null() };
     let stand = Box::into_raw(Box::new(Stand {
@@ -167,12 +179,13 @@ unsafe extern "C" fn create(_: *const clap_plugin_factory, _: *const clap_host, 
             activate: Some(activate),
             deactivate: Some(nothing),
             start_processing: Some(yes),
-            stop_processing: Some(nothing),
+            stop_processing: Some(stop_processing),
             reset: Some(nothing),
             process: Some(process),
             get_extension: Some(extension),
             on_main_thread: Some(nothing),
         },
+        host,
         which,
         held: Vec::new(),
         gain: 0.5,
@@ -279,6 +292,23 @@ fn a_copy_that_goes_is_destroyed() {
     let before = DESTROYED.load(Ordering::SeqCst);
     drop(load("test.half", &[]));
     assert!(DESTROYED.load(Ordering::SeqCst) > before);
+}
+
+#[test]
+fn a_copy_let_go_off_the_audio_thread_is_not_told_to_stop_processing_there() {
+    let _lib = library();
+    let before = STOPPED_OFF_THREAD.load(Ordering::SeqCst);
+    // Played on a thread of its own, which is its audio thread, then let go on this one.
+    let synth = std::thread::spawn(|| {
+        let mut synth = load("test.synth", &[]);
+        let (mut l, mut r) = (vec![0.0; 32], vec![0.0; 32]);
+        synth.process(&[], &mut l, &mut r);
+        synth
+    })
+    .join()
+    .unwrap();
+    drop(synth);
+    assert_eq!(STOPPED_OFF_THREAD.load(Ordering::SeqCst), before, "stop_processing came from a thread that is not the audio thread");
 }
 
 #[test]
