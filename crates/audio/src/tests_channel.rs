@@ -2,7 +2,7 @@
 
 use super::channel::{Event, MAX_EVENTS, Played, Tone, cuts, expand, start};
 use super::*;
-use loopcraft_project::{Channel, ChannelSettings, Note, Plugin, PluginKind, STEP, drum, sampler as sm};
+use loopcraft_project::{Channel, ChannelSettings, EffectSlot, Note, Plugin, PluginKind, STEP, drum, sampler as sm};
 
 const SR: u32 = 24000;
 
@@ -691,18 +691,83 @@ fn a_legato_note_in_the_amp_delay_of_a_voice_started_in_place_of_one_that_ran_ou
 #[test]
 fn a_legato_note_that_starts_in_place_of_a_voice_that_ran_out_cuts_off_its_cut_group() {
     // A fifth of a second of sample under a note held half a second, on a channel whose notes
-    // cut a held tone off; E5 just after 0.25 s, legato, after the sample has run out, starts a
-    // voice of its own, and cuts the tone off there, whatever the size of the blocks.
+    // cut a held tone off, which an Envelope Controller follows; E5 at 0.25 s (the first frame
+    // of a block of 1000 or 250 frames) or just after, legato, after the sample has run out,
+    // starts a voice of its own, and cuts the tone off there, whatever the size of the blocks.
+    // The controller lets go of the tone there too.
+    use loopcraft_project::envelope_controller as ev;
+    for start in [48, 49] {
+        let (p, bank) = short_sample(SR / 5, 50.0, vec![]);
+        let mut sampled = Channel { volume: 0.0, ..p.channels.into_iter().next().unwrap_or_default() };
+        assert!(sampled.settings.set("cut", 1.0));
+        let held = tone(&[("cut_by", 1.0)]);
+        let e5 = Note { start, len: 47, ..at(0, 1, 64) };
+        let mut p = project(vec![(sampled, vec![at(0, 4, 60), e5]), (held, vec![at(0, 4, 57)])]);
+        let mut envelope = Plugin::new(PluginKind::EnvelopeController);
+        for (param, value) in [(ev::ATTACK, 1.0), (ev::DECAY, 1.0), (ev::SUSTAIN, 1.0), (ev::RELEASE, 5.0), (ev::TRIGGER, 1.0), (ev::CHANNEL, 2.0)] {
+            assert!(envelope.set(param, value));
+        }
+        p.mixer[1].effects = vec![EffectSlot { plugin: envelope, ..EffectSlot::default() }];
+        let heard = same_in_any_blocks(&p, &bank, 0.5);
+        let x = AudioBuffer { sample_rate: SR, channels: vec![heard] };
+        let (before, after) = (energy(&x, 0.1, 0.24), energy(&x, 0.27, 0.5));
+        assert!(before > 0.0 && after == 0.0, "tick {start}: {before} {after}");
+        // Where the controller is at 0.24 s and at 0.5 s, in one block to there or in blocks of 240 frames.
+        let levels = [(0.24, 5760), (0.24, 240), (0.5, 12000), (0.5, 240)].map(|(secs, frames)| {
+            let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), SR as f32);
+            r.play();
+            live(&mut r, frames, secs);
+            r.fx.get(1).and_then(|chain| chain.level(0)).unwrap_or(f32::NAN)
+        });
+        assert!(levels[0] > 0.5 && (levels[0] - levels[1]).abs() < 1e-3, "tick {start}: {levels:?}");
+        assert!(levels[2] < 0.01 && (levels[2] - levels[3]).abs() < 1e-3, "tick {start}: {levels:?}");
+    }
+}
+
+#[test]
+fn a_legato_note_whose_voice_a_restarted_note_cut_off_starts_its_own() {
+    // A tone held under a note half a second long, which a restarted note of another channel
+    // cuts off just after 0.25 s (its sample ran out): a legato note of the tone's at that frame
+    // finds no voice held, its own fading out, and starts one of its own, in any size of block.
     let (p, bank) = short_sample(SR / 5, 50.0, vec![]);
     let mut sampled = Channel { volume: 0.0, ..p.channels.into_iter().next().unwrap_or_default() };
     assert!(sampled.settings.set("cut", 1.0));
-    let held = tone(&[("cut_by", 1.0)]);
-    let e5 = Note { start: 49, len: 47, ..at(0, 1, 64) };
-    let p = project(vec![(sampled, vec![at(0, 4, 60), e5]), (held, vec![at(0, 4, 57)])]);
+    let held = tone(&[("cut_by", 1.0), ("mono", 1.0), ("porta", 50.0)]);
+    let (e5, d5) = (Note { start: 49, len: 47, ..at(0, 1, 64) }, Note { start: 49, len: 47, ..at(0, 1, 62) });
+    let p = project(vec![(sampled, vec![at(0, 4, 60), e5]), (held, vec![at(0, 4, 57), d5])]);
     let heard = same_in_any_blocks(&p, &bank, 0.5);
-    let x = AudioBuffer { sample_rate: SR, channels: vec![heard] };
-    let (before, after) = (energy(&x, 0.1, 0.24), energy(&x, 0.27, 0.5));
-    assert!(before > 0.0 && after == 0.0, "{before} {after}");
+    // D5 from its first frame on, not A4 gliding there.
+    let d5 = hz_of(&heard, 0.27, 0.3);
+    assert!((d5 / 293.66 - 1.0).abs() < 0.01, "{d5} Hz");
+}
+
+#[test]
+fn a_restarted_sampler_voice_starts_its_song_synced_lfo_where_the_song_is() {
+    // A sampler whose LFO, a beat long, runs with the song and shakes its volume: a legato note
+    // after the sample ran out starts a voice of its own in the middle of a block, with the LFO
+    // at its rate and where the song has it, as in blocks of any size.
+    let notes = vec![at(0, 4, 60), Note { start: 49, len: 47, ..at(0, 1, 64) }];
+    let (mut p, bank) = short_sample(SR / 5, 50.0, notes);
+    if let Some(ch) = p.channels.first_mut() {
+        for (param, value) in [(sm::LFO_VOLUME, 1.0), (sm::LFO_SYNC, 5.0), (sm::LFO_RUN, 1.0)] {
+            assert!(ch.plugin.set(param, value));
+        }
+    }
+    let heard = same_in_any_blocks(&p, &bank, 0.5);
+    assert!(energy(&AudioBuffer { sample_rate: SR, channels: vec![heard] }, 0.26, 0.4) > 0.0);
+}
+
+#[test]
+fn a_slide_bends_the_voice_a_legato_note_held_on_past_it() {
+    // A fifth of a second of sample under a note held half a second; E5 at 0.25 s, legato and
+    // short, after the sample has run out, starts a voice of its own; G5 takes it over before it
+    // ends and holds it on past a slide to C6 at 0.3125 s, which bends it, in any size of block.
+    let slide = Note { start: 60, len: 6, slide: true, ..at(0, 1, 72) };
+    let notes = vec![at(0, 4, 60), Note { start: 48, len: 6, ..at(0, 1, 64) }, Note { start: 52, len: 30, ..at(0, 1, 67) }, slide];
+    let (p, bank) = short_sample(SR / 5, 20.0, notes);
+    let heard = same_in_any_blocks(&p, &bank, 0.5);
+    let (g5, c6) = (hz_of(&heard, 0.285, 0.31), hz_of(&heard, 0.34, 0.36));
+    assert!(c6 > g5 * 1.2, "{g5} Hz, then {c6} Hz");
 }
 
 #[test]

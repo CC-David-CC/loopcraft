@@ -1023,6 +1023,12 @@ impl Voice {
         }
     }
 
+    /// Whether it has played a frame: a voice that started in a block before, though its
+    /// `delay` is 0 as a voice's starting at the block's first frame is.
+    pub fn sounded(&self) -> bool {
+        self.rendered.is_some()
+    }
+
     /// The voice has played the block up to block frame `at` (from its first frame, or from
     /// where it had got to): what it is held for and cut off at counts from there.
     pub fn played_to(&mut self, at: usize) {
