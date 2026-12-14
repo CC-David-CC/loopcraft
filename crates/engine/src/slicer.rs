@@ -131,6 +131,44 @@ mod tests {
     }
 
     #[test]
+    fn marker_slices_are_the_cue_points_of_the_file_else_its_transients() {
+        // Two seconds at 8 kHz with hits on the first and third quarter, and three cue points
+        // elsewhere: a file read from disk.
+        let mut x = vec![0.0f32; 16000];
+        for frame in [0, 8000] {
+            for (t, sample) in x.iter_mut().skip(frame).take(400).enumerate() {
+                *sample = 0.9 * (-(t as f32) / 60.0).exp() * if t % 2 == 0 { 1.0 } else { -1.0 };
+            }
+        }
+        let audio = AudioBuffer { sample_rate: 8000, channels: vec![x] };
+        let dir = std::env::temp_dir().join(format!("loopcraft-slicer-markers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (marked, plain) = (dir.join("marked.wav"), dir.join("plain.wav"));
+        let wav = loopcraft_audiofile::encode_wav(&audio, loopcraft_audiofile::WavFormat::Pcm16);
+        std::fs::write(&marked, loopcraft_audiofile::mark_wav(wav.clone(), &[2000, 6000, 12000])).unwrap();
+        std::fs::write(&plain, wav).unwrap();
+
+        let mut s = session(&audio);
+        s.execute("channel.add", &json!({"kind": "slicer", "sample": marked.to_str().unwrap()})).unwrap();
+        s.execute("channel.param", &json!({"param": "mode", "value": 2})).unwrap();
+        let plugin = &s.project.channels[s.channel].plugin;
+        assert_eq!(s.slice_frames(plugin), [(0, 2000), (2000, 6000), (6000, 12000), (12000, 16000)]);
+        let out = s.execute("slicer.toPattern", &json!({})).unwrap();
+        assert_eq!(out["slices"].as_u64(), Some(4));
+        assert_eq!(notes(&s), [(0, 48, 60), (48, 96, 61), (144, 144, 62), (288, 96, 63)]);
+        // The other modes do not look at the markers.
+        s.execute("channel.param", &json!({"param": "mode", "value": 1})).unwrap();
+        let transients = s.slice_frames(&s.project.channels[s.channel].plugin);
+        assert_eq!(transients, [(0, 8000), (8000, 16000)]);
+
+        // A file without markers is cut at its transients in Markers mode too.
+        s.execute("channel.add", &json!({"kind": "slicer", "sample": plain.to_str().unwrap()})).unwrap();
+        s.execute("channel.param", &json!({"param": "mode", "value": 2})).unwrap();
+        assert_eq!(s.slice_frames(&s.project.channels[s.channel].plugin), transients);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn what_cannot_be_sliced_is_an_error_and_changes_nothing() {
         let mut s = session(&AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 800]] });
         s.add_sample("empty", AudioBuffer::default());

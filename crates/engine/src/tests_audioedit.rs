@@ -278,6 +278,50 @@ fn the_envelope_and_the_markers_ride_along_and_markers_make_pads() {
 }
 
 #[test]
+fn markers_make_a_slicer_on_a_file_that_keeps_them() {
+    let (mut s, dir, i) = session("slicer");
+    let (before, rack) = (s.project.clone(), s.project.channels.len());
+    assert!(s.execute("audio.markersToSlicer", &json!({})).is_err(), "nothing is marked");
+    run(&mut s, "audio.marker", json!({"at": 0}));
+    run(&mut s, "audio.marker", json!({"at": 8000}));
+    assert!(s.execute("audio.markersToSlicer", &json!({})).is_err(), "markers at the ends start no slice");
+    assert!(std::sync::Arc::ptr_eq(&before, &s.project) && files(&dir) == 0);
+    run(&mut s, "audio.marker", json!({"clear": true}));
+    for at in [3000, 5000, 7000] {
+        run(&mut s, "audio.marker", json!({"at": at}));
+    }
+    // An edit not yet applied moves the markers along, and is heard in the slices.
+    run(&mut s, "audio.op", json!({"op": "delete", "from": 0, "to": 1000}));
+    let made = run(&mut s, "audio.markersToSlicer", json!({}));
+    let channel = made["channel"].as_u64().unwrap() as usize;
+    let slicer = &s.project.channels[channel];
+    let path = made["path"].as_str().unwrap().to_string();
+    assert_eq!(
+        (slicer.plugin.kind, slicer.plugin.get(loopcraft_project::slicer::MODE), slicer.plugin.sample.as_str()),
+        (PluginKind::Slicer, 2.0, path.as_str())
+    );
+    assert_eq!((made["slices"].as_u64(), s.channel, s.project.channels.len()), (Some(4), channel, rack + 1));
+    assert!(path.ends_with("vocal slices 1.wav") && files(&dir) == 1, "{path}");
+    // The edit stays in the editor, and the sampler keeps its file.
+    assert!(s.project.channels[i].plugin.sample == "vocal.wav" && s.editor_pending());
+    assert_eq!(**s.sample(&path).unwrap(), shown(&s));
+    assert_eq!(s.slice_frames(&s.project.channels[channel].plugin), [(0, 2000), (2000, 4000), (4000, 6000), (6000, 7000)]);
+    // The markers are in the file: read again, it is cut the same.
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(loopcraft_audiofile::wav_markers(&bytes), [2000, 4000, 6000]);
+    let mut fresh = Session::default();
+    fresh.execute("channel.add", &json!({"kind": "slicer", "sample": path})).unwrap();
+    fresh.execute("channel.param", &json!({"param": "mode", "value": 2})).unwrap();
+    assert_eq!(fresh.slice_frames(&fresh.project.channels[fresh.channel].plugin).len(), 4);
+    assert_eq!(run(&mut s, "slicer.toPattern", json!({}))["slices"].as_u64(), Some(4));
+    // One undo step takes the new channel away.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.project.channels.len(), rack);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_tempo_of_a_loop_is_found_and_set_as_the_samplers_and_a_selection_is_measured() {
     let (mut s, dir, i) = session("tempo");
     // Four seconds at 8 kHz of clicks at 120 BPM, a weaker one between.

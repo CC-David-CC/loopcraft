@@ -226,6 +226,12 @@ pub fn parse_sf2(bytes: &[u8]) -> Result<loopcraft_dsp::SoundFont, Error> {
     Ok(loopcraft_dsp::SoundFont { name: font.name, pool: std::sync::Arc::new(pool), presets })
 }
 
+/// Cue points of WAV files: the markers a file holds ([`wav_markers`]), and a file with markers
+/// written in ([`mark_wav`]).
+pub mod cue;
+
+pub use cue::{mark_wav, wav_markers};
+
 /// A minimal ZIP container reader/writer, delegated to [`craft_zip`]. The reader treats every byte
 /// as hostile: offsets and sizes are checked against the file, checksums are verified, and an entry
 /// whose name could leave the folder it is unpacked into (`..`, an absolute path, a drive letter,

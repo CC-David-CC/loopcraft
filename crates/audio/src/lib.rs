@@ -56,13 +56,14 @@ pub use stretch::Stretched;
 use voice::{Spare, Voice};
 
 /// What the files named by [`loopcraft_project::Plugin::sample`] hold, by that path: decoded
-/// audio (the bank is used as that map), parsed SoundFonts, and the transients of the audio the
-/// Slicer cuts at.
+/// audio (the bank is used as that map), parsed SoundFonts, and the transients and the markers
+/// (frames, in order, each once) of the audio the Slicer cuts at.
 #[derive(Clone, Default)]
 pub struct SampleBank {
     audio: HashMap<String, Arc<AudioBuffer>>,
     pub fonts: HashMap<String, Arc<SoundFont>>,
     pub onsets: HashMap<String, Arc<[Onset]>>,
+    pub markers: HashMap<String, Arc<[usize]>>,
 }
 
 impl SampleBank {

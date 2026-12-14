@@ -18,7 +18,9 @@ use std::sync::Arc;
 use loopcraft_audio::{CLIP_GAIN_DB, FxRender};
 use loopcraft_dsp::edit::{self, CURVES, Curve, Edit, MAX_REPAIR, RATES};
 use loopcraft_dsp::{AudioBuffer, Quality};
-use loopcraft_project::{CLIP_FINE, CLIP_STRETCH, CLIP_TRANSPOSE, Channel, ClipSource, EffectSlot, MAX_TICK, Plugin, PluginKind, Tick, drum_pads, sampler};
+use loopcraft_project::{
+    CLIP_FINE, CLIP_STRETCH, CLIP_TRANSPOSE, Channel, ClipSource, EffectSlot, MAX_TICK, Plugin, PluginKind, Tick, drum_pads, sampler, slicer,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -96,6 +98,14 @@ pub const COMMANDS: &[Command] = &[
         "",
         "a new Drum Pads channel with a pad for each stretch between the editor's markers (16 at most), on the sample with its edits applied",
         markers_to_pads,
+    ),
+    cmd(
+        "audio.markersToSlicer",
+        "Markers to slicer",
+        "",
+        "",
+        "a new Slicer channel, in Markers mode, on a new file of the sample as the editor plays it (its edits, under its gain envelope) with the editor's markers written in: a slice starts at each marker; the edits stay in the editor",
+        markers_to_slicer,
     ),
     no_history(cmd(
         "audio.measure",
@@ -945,6 +955,32 @@ fn markers_to_pads(s: &mut Session, _: &Value) -> Result<Value> {
     let channel = s.edit().add_channel(Channel { name, plugin, ..Channel::default() }).ok_or_else(crate::commands::rack_full)?;
     s.channel = channel;
     Ok(json!({"channel": channel, "pads": pads}))
+}
+
+/// A Slicer on the editor's sample, cut at its markers. The sample as it is heard in the editor
+/// (with its edits, under its gain envelope) is written as a new file with the markers in it as
+/// cue points, which other audio software reads too, so they stay with it. The edits stay in the
+/// editor, and the channel it is open on keeps its file.
+fn markers_to_slicer(s: &mut Session, _: &Value) -> Result<Value> {
+    let editor = &s.view.audio_editor;
+    let closed = || Error::BadParam("the audio editor is not open".into());
+    let i = s.project.channels.iter().position(|c| Some(c.id) == editor.channel).ok_or_else(closed)?;
+    let audio = edit::envelope(&*s.editor_audio().ok_or_else(closed)?, &editor.envelope);
+    let frames = audio.frames();
+    let markers: Vec<usize> = editor.markers.iter().copied().filter(|at| *at > 0 && *at < frames).collect();
+    if markers.is_empty() {
+        return Err(Error::BadParam("mark the sample first: a slice starts at each marker inside it".into()));
+    }
+    let stem = edit_stem(file_at(s, i, editor.pad).unwrap_or("")).to_string();
+    crate::commands::room_in_rack(s, 1)?;
+    let path = s.keep_marked_wav(&audio, &markers, |n| format!("{stem} slices {n}.wav"))?;
+    s.add_marked_sample(&path, audio, markers);
+    let mut plugin = Plugin { sample: path.clone(), ..Plugin::new(PluginKind::Slicer) };
+    plugin.set(slicer::MODE, 2.0);
+    let slices = s.slice_frames(&plugin).len();
+    let channel = s.edit().add_channel(Channel { name: format!("{stem} slices"), plugin, ..Channel::default() }).ok_or_else(crate::commands::rack_full)?;
+    s.channel = channel;
+    Ok(json!({"channel": channel, "slices": slices, "path": path}))
 }
 
 fn measure(s: &mut Session, p: &Value) -> Result<Value> {

@@ -36,7 +36,7 @@ use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use loopcraft_audio::song_secs;
-use loopcraft_audiofile::{WavFormat, encode_wav};
+use loopcraft_audiofile::{WavFormat, encode_wav, mark_wav};
 use loopcraft_dsp::AudioBuffer;
 use loopcraft_project::{ClipSource, Project, Tick, sampler};
 use serde_json::{Value, json};
@@ -495,12 +495,17 @@ impl Session {
     /// Writes `audio` as a new 24-bit WAV in the recordings folder and returns its path. The file
     /// is the first of `name(1)`, `name(2)`… that is not there yet: never over an earlier one.
     pub(crate) fn keep_wav(&self, audio: &AudioBuffer, name: impl Fn(u32) -> String) -> Result<String> {
+        self.keep_marked_wav(audio, &[], name)
+    }
+
+    /// [`Session::keep_wav`], with a cue point at each of `markers` (frames) in the file.
+    pub(crate) fn keep_marked_wav(&self, audio: &AudioBuffer, markers: &[usize], name: impl Fn(u32) -> String) -> Result<String> {
         let dir = self.recordings_dir()?;
         let io = |at: &Path, e: std::io::Error| Error::Io(format!("{}: {e}", at.display()));
         std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
         let file = Self::free_file(&dir, name)?;
         let path = file.to_str().ok_or_else(|| Error::Io(format!("{}: the path is not valid Unicode", file.display())))?.to_string();
-        if let Err(e) = std::fs::write(&file, encode_wav(audio, WavFormat::Pcm24)) {
+        if let Err(e) = std::fs::write(&file, mark_wav(encode_wav(audio, WavFormat::Pcm24), markers)) {
             // A full disk leaves no half-written file behind.
             let _ = std::fs::remove_file(&file);
             return Err(io(&file, e));
