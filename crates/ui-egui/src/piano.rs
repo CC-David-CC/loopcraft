@@ -1281,14 +1281,56 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             None => (tool != Tool::Select).then(|| ((channel, in_key(key_of(pos.y))), None)),
         };
     }
-    // Delete and Backspace with the pointer over the roll (when the grid does not have the
-    // keyboard) take the selection away, and do so first: a resize of those notes lets go.
+    let on_note = resp.interact_pointer_pos().filter(|_| resp.secondary_clicked()).and_then(note_at).map(|(i, _)| i);
+    if let Some(i) = on_note {
+        // Right-clicking one of several selected notes deletes them all.
+        let group = app.piano.group(i);
+        app.piano.selected.clear();
+        app.exec("note.removeMany", json!({"channel": channel, "indexes": group}));
+    }
+
+    // Note tools: a right-click on empty space opens them too.
+    let open = if resp.secondary_clicked() {
+        Some(egui::SetOpenCommand::Bool(on_note.is_none()))
+    } else if resp.clicked() {
+        Some(egui::SetOpenCommand::Bool(false))
+    } else {
+        None
+    };
+    egui::Popup::context_menu(&resp).open_memory(open).show(|ui| pick = tools_menu(app, ui, tool_grid, scale).or(pick.take()));
+
     if ui.rect_contains_pointer(rect) && !ui.ctx().text_edit_focused() {
-        let pressed = |key: Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
-        if pressed(Key::Delete) || pressed(Key::Backspace) {
+        let pressed = |modifiers: Modifiers, key: Key| ui.input_mut(|i| i.consume_key(modifiers, key));
+        // (While the grid has the keyboard, deleting is its command's, by whatever key that is bound to.)
+        if !resp.has_focus() && (pressed(Modifiers::NONE, Key::Delete) || pressed(Modifiers::NONE, Key::Backspace)) {
             let group = std::mem::take(&mut app.piano.selected);
             if !group.is_empty() {
                 app.exec("note.removeMany", json!({"channel": channel, "indexes": group}));
+            }
+        }
+        let on_grid = || json!({"grid": tool_grid});
+        // Ctrl moves by an octave or a bar, Shift by a semitone or a grid step.
+        let nudges = [(Modifiers::SHIFT, i64::from(snap_to)), (Modifiers::COMMAND, i64::from(bar))];
+        let moves = nudges
+            .into_iter()
+            .flat_map(|(modifiers, by)| [(modifiers, Key::ArrowLeft, json!({"dstart": -by})), (modifiers, Key::ArrowRight, json!({"dstart": by}))]);
+        let keyed = TRANSPOSE
+            .into_iter()
+            .map(|(modifiers, key, semitones, ..)| (modifiers, key, Pick::Run("note.transpose", json!({"semitones": semitones}))))
+            .chain(moves.map(|(modifiers, key, by)| (modifiers, key, Pick::Run("note.edit", by))))
+            .chain([
+                (Modifiers::COMMAND, Key::A, Pick::SelectAll),
+                (Modifiers::COMMAND, Key::I, Pick::Invert),
+                (Modifiers::COMMAND, Key::Q, Pick::Run("note.quantize", on_grid())),
+                (Modifiers::COMMAND, Key::L, Pick::Run("note.legato", json!({}))),
+                (Modifiers::COMMAND, Key::U, Pick::Run("note.chop", on_grid())),
+                (Modifiers::ALT, Key::R, Pick::Dialog("randomize")),
+                (Modifiers::ALT, Key::W, Pick::Dialog("claw")),
+                (Modifiers::ALT, Key::F, Pick::Dialog("flam")),
+            ]);
+        for (modifiers, key, picked) in keyed {
+            if pressed(modifiers, key) {
+                pick = Some(picked);
             }
         }
     }
@@ -1298,8 +1340,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // the notes it took hold of: should they change under it (a key deleted them, the roll
     // switched channel or pattern) or the window lose the keyboard, it lets go with no change,
     // as it does on Escape (also one that comes with the release). The notes are checked as the
-    // project is now, after the keys of this frame, and all of them: a note that took a deleted
-    // one's place shifts the indexes even when it is the same.
+    // project is now, after the keys of this frame (the grid's, and Delete over the roll above),
+    // and all of them: a note that took a deleted one's place shifts the indexes even when it is
+    // the same.
     if let Some(Drag::Resize { index, press_origin, within }) = app.piano.drag {
         let session = &app.session;
         let (id, list) = &app.piano.resize_list;
@@ -1379,52 +1422,6 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     if !matches!(app.piano.drag, Some(Drag::Resize { .. })) {
         app.piano.resizing.clear();
         app.piano.resize_list = (0, Vec::new());
-    }
-    let on_note = resp.interact_pointer_pos().filter(|_| resp.secondary_clicked()).and_then(note_at).map(|(i, _)| i);
-    if let Some(i) = on_note {
-        // Right-clicking one of several selected notes deletes them all.
-        let group = app.piano.group(i);
-        app.piano.selected.clear();
-        app.exec("note.removeMany", json!({"channel": channel, "indexes": group}));
-    }
-
-    // Note tools: a right-click on empty space opens them too.
-    let open = if resp.secondary_clicked() {
-        Some(egui::SetOpenCommand::Bool(on_note.is_none()))
-    } else if resp.clicked() {
-        Some(egui::SetOpenCommand::Bool(false))
-    } else {
-        None
-    };
-    egui::Popup::context_menu(&resp).open_memory(open).show(|ui| pick = tools_menu(app, ui, tool_grid, scale).or(pick.take()));
-
-    if ui.rect_contains_pointer(rect) && !ui.ctx().text_edit_focused() {
-        let pressed = |modifiers: Modifiers, key: Key| ui.input_mut(|i| i.consume_key(modifiers, key));
-        let on_grid = || json!({"grid": tool_grid});
-        // Ctrl moves by an octave or a bar, Shift by a semitone or a grid step.
-        let nudges = [(Modifiers::SHIFT, i64::from(snap_to)), (Modifiers::COMMAND, i64::from(bar))];
-        let moves = nudges
-            .into_iter()
-            .flat_map(|(modifiers, by)| [(modifiers, Key::ArrowLeft, json!({"dstart": -by})), (modifiers, Key::ArrowRight, json!({"dstart": by}))]);
-        let keyed = TRANSPOSE
-            .into_iter()
-            .map(|(modifiers, key, semitones, ..)| (modifiers, key, Pick::Run("note.transpose", json!({"semitones": semitones}))))
-            .chain(moves.map(|(modifiers, key, by)| (modifiers, key, Pick::Run("note.edit", by))))
-            .chain([
-                (Modifiers::COMMAND, Key::A, Pick::SelectAll),
-                (Modifiers::COMMAND, Key::I, Pick::Invert),
-                (Modifiers::COMMAND, Key::Q, Pick::Run("note.quantize", on_grid())),
-                (Modifiers::COMMAND, Key::L, Pick::Run("note.legato", json!({}))),
-                (Modifiers::COMMAND, Key::U, Pick::Run("note.chop", on_grid())),
-                (Modifiers::ALT, Key::R, Pick::Dialog("randomize")),
-                (Modifiers::ALT, Key::W, Pick::Dialog("claw")),
-                (Modifiers::ALT, Key::F, Pick::Dialog("flam")),
-            ]);
-        for (modifiers, key, picked) in keyed {
-            if pressed(modifiers, key) {
-                pick = Some(picked);
-            }
-        }
     }
     let (note, vel) = held_key.or(held_note).unzip();
     app.preview(note, vel.flatten());
