@@ -578,6 +578,8 @@ pub(crate) struct Voice {
     tuned: f32,
     /// Pitch bend: semitones from the note's own key and the ratio that makes.
     bend: f32,
+    /// The bend of the last frame it played ([`Voice::heard_pitch`]); none before its first.
+    rendered: Option<f32>,
     ratio: f32,
     /// The glide under way: frames until it starts, where it ends and semitones per frame (0 = none).
     glide: (usize, f32, f32),
@@ -826,6 +828,7 @@ impl Voice {
             fade: None,
             tuned,
             bend: 0.0,
+            rendered: None,
             ratio: 1.0,
             glide: (0, 0.0, 0.0),
             hat,
@@ -1120,6 +1123,22 @@ impl Voice {
     /// The next frame, every note `master` times as fast as its own pitch (the master pitch as
     /// a speed; an audio clip's voice ignores it). At 1 every frame is what it was without one.
     pub fn next_at(&mut self, master: f32) -> Option<(f32, f32)> {
+        let out = self.frame_at(master);
+        // (A frame that ends the voice is no frame heard, whatever pitch it moved to.)
+        if out.is_some() {
+            self.rendered = Some(self.bend);
+        }
+        out
+    }
+
+    /// The pitch (semitones, as it sounds) of the last frame it played; before its first, the
+    /// pitch it starts at.
+    pub fn heard_pitch(&self) -> f32 {
+        f32::from(self.key) + self.tuned + self.rendered.unwrap_or(self.bend)
+    }
+
+    /// [`Voice::next_at`], but for what it last played.
+    fn frame_at(&mut self, master: f32) -> Option<(f32, f32)> {
         let (wait, to, step) = &mut self.glide;
         if *wait > 0 {
             *wait -= 1;

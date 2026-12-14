@@ -613,6 +613,58 @@ fn a_legato_note_whose_voice_has_run_out_starts_its_own_and_glides_in_from_the_l
     }
 }
 
+/// A mono sampler channel with a sine of `len` frames, played as recorded on C5, and porta `ms`.
+fn short_sample(len: u32, ms: f32, notes: Vec<Note>) -> (Project, Arc<SampleBank>) {
+    let mut bank = SampleBank::new();
+    bank.insert("short".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![(0..len).map(|i| (i as f32 * 0.1).sin() * 0.5).collect()] }));
+    let mut sampler = Plugin::new(PluginKind::Sampler);
+    sampler.sample = "short".into();
+    let channel = Channel { plugin: sampler, volume: 1.0, ..channel(&[("mono", 1.0), ("porta", ms)]) };
+    (project(vec![(channel, notes)]), Arc::new(bank))
+}
+
+#[test]
+fn legato_notes_after_a_voice_that_ran_out_take_over_the_one_that_started_in_its_place() {
+    // A fifth of a second of sample under a note held half a second; E5 at 0.25 s and G5 at
+    // 0.375 s, legato. The sample has run out by E5, which starts a voice of its own; G5 glides
+    // that one on. One attack, then one glide, whatever the size of the blocks.
+    let (p, bank) = short_sample(SR / 5, 50.0, vec![at(0, 4, 60), at(2, 2, 64), at(3, 1, 67)]);
+    let heard = [12000, 1000, 250].map(|frames| {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), SR as f32);
+        r.play();
+        live(&mut r, frames, 0.5).channels.swap_remove(0)
+    });
+    for other in &heard[1..] {
+        let far = heard[0].iter().zip(other).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(far < 1e-4, "{far}");
+    }
+    // G5 is heard on E5's voice: a sample started at 0.375 s would still sound at 0.5 s.
+    let (e5, g5) = (hz_of(&heard[0], 0.27, 0.36), hz_of(&heard[0], 0.39, 0.4));
+    assert!(e5 > 0.0 && g5 > e5, "{e5} {g5}");
+    assert!(heard[0][(0.44 * f64::from(SR)) as usize..].iter().all(|s| *s == 0.0), "one sample's length from E5, nothing");
+}
+
+/// [`hz`] of a left channel at [`SR`].
+fn hz_of(x: &[f32], from: f64, to: f64) -> f64 {
+    hz(&AudioBuffer { sample_rate: SR, channels: vec![x.to_vec()] }, from, to)
+}
+
+#[test]
+fn a_frame_a_voice_does_not_play_is_no_pitch_it_was_heard_at() {
+    // A quarter of a second of sample under a held C5; at 0.25 s, as the sample ends, C9
+    // (flagged) takes over, legato, with a glide of a millisecond. The voice ends at that frame
+    // without playing it: C9 starts a voice of its own, gliding up from C5, not from a glide
+    // step the old voice never played.
+    let (p, bank) = short_sample(SR / 4, 1.0, vec![at(0, 3, 60), Note { porta: true, ..at(2, 2, 108) }]);
+    let mut r = Renderer::new(Arc::new(p), bank, SR as f32);
+    r.play();
+    live(&mut r, SR as usize / 4, 0.25);
+    r.render(&mut [0.0; 2]);
+    // One frame of 24 into its 48-semitone glide.
+    let up = r.voices.iter().find(|v| v.key == 108).map(Voice::heard_pitch);
+    assert!(up.is_some_and(|pitch| (pitch - 62.0).abs() < 0.01), "{up:?}");
+}
+
 #[test]
 fn a_portamento_note_glides_in_from_where_the_note_before_it_got_to() {
     // A3, then A4 at 0.25 s gliding in from it over 400 ms, but cut off on the way by A2 at 0.5 s:

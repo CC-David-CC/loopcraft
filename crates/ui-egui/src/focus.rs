@@ -1546,6 +1546,35 @@ mod tests {
     }
 
     #[test]
+    fn insert_and_enter_write_the_kind_of_note_the_draw_mode_says() {
+        let mut rig = rig();
+        let none = Modifiers::NONE;
+        rig.run("view.pianoRoll", json!({"open": true}));
+        rig.h.get_by_label_contains("Piano roll,").focus();
+        rig.frames(3);
+        let kinds = |rig: &Rig| {
+            let project = &rig.app().session.project;
+            project.patterns[0].notes.get(&project.channels[0].id).into_iter().flatten().map(|n| (n.start, n.slide, n.porta)).collect::<Vec<_>>()
+        };
+        // (What the channel had is left as it is.)
+        let kit = kinds(&rig);
+        rig.h.state_mut().session.view.piano.porta = true;
+        press(&mut rig, none, Key::Insert);
+        (rig.h.state_mut().session.view.piano.porta, rig.h.state_mut().session.view.piano.slide) = (false, true);
+        press(&mut rig, none, Key::ArrowRight);
+        press(&mut rig, none, Key::ArrowRight);
+        press(&mut rig, none, Key::Enter);
+        let written: Vec<_> = kinds(&rig).into_iter().filter(|k| !kit.contains(k)).collect();
+        assert_eq!(written, [(0, false, true), (2 * TICKS, true, false)]);
+        // On a note, Enter selects it and writes nothing.
+        press(&mut rig, none, Key::ArrowLeft);
+        press(&mut rig, none, Key::ArrowLeft);
+        press(&mut rig, none, Key::Enter);
+        assert_eq!(kinds(&rig).len(), kit.len() + 2);
+        assert_eq!(rig.app().piano.selected.len(), 1);
+    }
+
+    #[test]
     fn overlapping_notes_are_edited_one_at_a_time_and_a_resize_at_its_limit_says_so() {
         let mut rig = rig();
         let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);

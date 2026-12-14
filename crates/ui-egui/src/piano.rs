@@ -321,7 +321,11 @@ fn grid_command(app: &mut LoopcraftApp, command: &str, far: bool, (channel, patt
         params["indexes"] = json!(app.piano.selected);
     }
     match command {
-        _ if writes => params["len"] = json!(app.piano.note_len),
+        _ if writes => {
+            // A note written is of the kind the draw mode says.
+            let draw = &app.session.view.piano;
+            (params["len"], params["slide"], params["porta"]) = (json!(app.piano.note_len), json!(draw.slide), json!(draw.porta));
+        }
         "pianoRoll.moveUp" | "pianoRoll.moveDown" => params["semitones"] = json!(if far { 12 } else { 1 }),
         "pianoRoll.moveLeft" | "pianoRoll.moveRight" => params["grid"] = json!(if far { bar } else { step }),
         _ => params["grid"] = json!(step),

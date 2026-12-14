@@ -291,7 +291,7 @@ fn queue_handoff(queue: &mut Vec<Handoff>, room: usize, handoff: Handoff) {
 
 /// What waits for the frame of the renderer's clock (`at`) at which it takes over a voice
 /// (`voice`, its [`Voice::id`]): a legato note's filter shifts (cutoff, resonance) and its glide
-/// (semitones from the voice's key, frames), or a slide note's glide. Each is made in the order
+/// (to a pitch, MIDI key and fine, over frames), or a slide note's glide. Each is made in the order
 /// of the frames, however many fall in a block. `note`: the glide is to a note the channel now
 /// plays ([`Struck`]), which starts a voice of its own there if this one has ended by then.
 #[derive(Clone, Copy)]
@@ -343,15 +343,15 @@ fn glided_from(struck: &[Struck], channel: u32, frame: u64, sounding: impl Fn(u6
     }
 }
 
-/// The pitch the voice of an id among `voices` sounds at now, for [`glided_from`].
+/// The pitch the voice of an id among `voices` was last heard at, for [`glided_from`].
 fn sounding(voices: &[Voice]) -> impl Fn(u64) -> Option<f32> + '_ {
-    move |id| voices.iter().find(|v| v.id == id).map(Voice::pitch)
+    move |id| voices.iter().find(|v| v.id == id).map(Voice::heard_pitch)
 }
 
 /// `v` has ended: what is kept in mind of it is the pitch it was last heard at.
 fn let_go(struck: &mut [Struck], v: &Voice) {
     if let Some(s) = struck.iter_mut().find(|s| s.voice == v.id) {
-        s.pitch = v.pitch();
+        s.pitch = v.heard_pitch();
     }
 }
 
@@ -1351,7 +1351,7 @@ impl Renderer {
             // A cut already waiting for the voice ends the new note there too.
             voice_gate(&mut self.gates, v);
             // Its glide and filter wait for its frame, after those due by then: of two at one frame the later wins.
-            let glide = Some((f32::from(e.key) + e.fine - f32::from(v.key), frames));
+            let glide = Some((f32::from(e.key) + e.fine, frames));
             // Should the voice end before then, the note starts one of its own there.
             let again = Again { event: *e, channel: ch.id, gate, played, seed, cue: self.gate_seq };
             let handoff = Handoff { voice: v.id, at: self.elapsed + at as u64, shift: Some((e.cutoff, e.resonance)), glide, note: Some(again) };
@@ -1589,7 +1589,7 @@ impl Renderer {
         for &(ch, at, key, frames) in &slides {
             // Its glide waits for its frame, as a legato note's does ([`Handoff`]).
             for v in self.voices.iter_mut().filter(|v| v.channel == ch && v.held_at(at)) {
-                let glide = Some((key - f32::from(v.key), frames));
+                let glide = Some((key, frames));
                 let handoff = Handoff { voice: v.id, at: self.elapsed + at as u64, shift: None, glide, note: None };
                 queue_handoff(&mut self.handoffs, MAX_HANDOFFS, handoff);
             }
@@ -1885,9 +1885,9 @@ impl Renderer {
     fn legato_heard(&mut self, channels: &[Channel], clock: u64, heard: usize, upto: usize) {
         for i in heard..upto {
             let Some(h) = self.handoffs.get(i).copied() else { break };
-            let (Some(again), Some((semis, _))) = (h.note, h.glide) else { continue };
+            let (Some(again), Some((to, _))) = (h.note, h.glide) else { continue };
             if let Some(v) = self.voices.iter().find(|v| v.id == h.voice) {
-                let told = (v.id, v.reached(semis));
+                let told = (v.id, v.reached(to - f32::from(v.key)));
                 remember(&mut self.struck, again.channel, h.at, told, sounding(&self.voices));
                 continue;
             }
@@ -1897,11 +1897,34 @@ impl Renderer {
             if self.voice_note(channels, &e, h.at.saturating_sub(clock) as usize, (again.gate, again.played, again.seed, again.cue), None) {
                 let last = self.voices.len().saturating_sub(1);
                 self.onset(channels, last, h.at);
-                if let Some(v) = self.voices.last_mut() {
-                    v.late = true;
+                let Some(v) = self.voices.last_mut() else { continue };
+                v.late = true;
+                // What was to take the ended voice over later takes this one over, held as long
+                // as each legato note says, as it was to hold the other.
+                let mut moved = false;
+                for later in self.handoffs.iter_mut().skip(i + 1).filter(|later| later.voice == h.voice) {
+                    later.voice = v.id;
+                    if let Some(next) = later.note {
+                        v.cue = next.cue;
+                        v.legato(later.at.saturating_sub(clock) as usize, next.gate, next.played);
+                        voice_gate(&mut self.gates, v);
+                    }
+                    moved = true;
+                }
+                // (Those of this block are found by voice.)
+                if moved {
+                    self.index_by_voice();
                 }
             }
         }
+    }
+
+    /// Sorts [`Renderer::by_voice`], the places of the block's handoffs, by voice, then frame,
+    /// then the queue's own order. Nothing is allocated.
+    fn index_by_voice(&mut self) {
+        let handoffs = &self.handoffs;
+        let key = |i: usize| handoffs.get(i).map_or((u64::MAX, u64::MAX, i), |h| (h.voice, h.at, i));
+        self.by_voice.sort_unstable_by_key(|&i| key(i));
     }
 
     /// The first frame of voice `i`, at `frame` of the renderer's clock: a portamento note glides
@@ -1995,11 +2018,9 @@ impl Renderer {
         // The block is played in stretches, each up to the next frame a note starts or a legato
         // note takes over at, so what each channel plays is kept in mind in the order it sounds.
         // Each voice's in the order of their frames (the queue's own order where they share one).
-        let handoffs = self.handoffs.get(..due).unwrap_or_default();
-        let key = |i: usize| handoffs.get(i).map_or((u64::MAX, u64::MAX, i), |h| (h.voice, h.at, i));
         self.by_voice.clear();
         self.by_voice.extend(0..due);
-        self.by_voice.sort_unstable_by_key(|&i| key(i));
+        self.index_by_voice();
         // At the block's end what was played at its last frames is kept in mind, and what starts
         // late for it is played, in a last stretch of none of its own.
         let (mut lo, mut heard, mut next) = (0, 0, 0);
@@ -2036,8 +2057,8 @@ impl Renderer {
                             if let Some(shift) = h.shift {
                                 v.hand_over(ch, shift);
                             }
-                            if let Some((semis, glide_frames)) = h.glide {
-                                v.glide(v.delay, semis, glide_frames);
+                            if let Some((to, glide_frames)) = h.glide {
+                                v.glide(v.delay, to - f32::from(v.key), glide_frames);
                             }
                         }
                         // (Standing still, `glide` is 0 and this is `from` to the bit.)
