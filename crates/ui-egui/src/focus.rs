@@ -148,6 +148,9 @@ struct Go {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Menu {
     Item,
+    /// A row of a list in a menu that makes only the rows in sight ([`crate::widgets::list_item`]):
+    /// the list moves the keyboard along itself with Up, Down, Home and End, to rows not laid out.
+    Row,
     /// It opens a submenu.
     Sub,
     /// A title of the menu bar.
@@ -650,6 +653,7 @@ impl Focus {
             }
             (Menu::Bar, Key::ArrowDown | Key::ArrowUp) => self.open_bar(ctx, on),
             (Menu::Bar, _) => used = false,
+            (Menu::Row, Key::ArrowDown | Key::ArrowUp | Key::Home | Key::End) => used = false,
             (_, Key::ArrowDown) => focus(step(&level, at, 1)),
             (_, Key::ArrowUp) => focus(step(&level, at, -1)),
             (_, Key::Home) => focus(level.first().copied()),

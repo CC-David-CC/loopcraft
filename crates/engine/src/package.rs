@@ -567,7 +567,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let project = |sample: &str| {
             let mut p = Project::default();
-            p.add_channel(Channel { plugin: Plugin { sample: sample.to_string(), ..Plugin::new(PluginKind::Sampler) }, ..Channel::default() });
+            p.add_channel(Channel { plugin: Plugin { sample: sample.to_string(), ..Plugin::new(PluginKind::Sampler) }, ..Channel::default() }).unwrap();
             serde_json::to_vec(&p).unwrap()
         };
         let package = |sample: &str| zip::write(&[(PROJECT_ENTRY, project(sample)), (sample, encode_wav(&tone(220.0), WavFormat::Pcm16))]).unwrap();

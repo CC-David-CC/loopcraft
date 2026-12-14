@@ -137,7 +137,7 @@ fn volume_shaper_follows_its_curve_at_the_song_position_in_every_render() {
 
     // In a song: a held tone under a gate of eight steps a bar sounds in the first half of each.
     let mut p = Project { tempo: 120.0, ..Project::default() };
-    let ch = p.add_channel(Channel { plugin: plugin_with(PluginKind::ToneGen, &[(tg::SIGNAL, 3.0)]), volume: 1.0, insert: 1, ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin: plugin_with(PluginKind::ToneGen, &[(tg::SIGNAL, 3.0)]), volume: 1.0, insert: 1, ..Channel::default() }).unwrap();
     p.patterns[0].notes = [(p.channels[ch].id, vec![Note { key: 69, len: PPQ * 4, ..Note::default() }])].into();
     p.mixer[1].effects = vec![EffectSlot { plugin: shaper(&[(sh::SHAPE, 2.0), (sh::LENGTH, 2.0)]), ..EffectSlot::default() }];
     let p = Arc::new(p);
@@ -598,7 +598,7 @@ fn granular_reads_where_its_position_says_and_is_the_same_cloud_for_the_same_not
     // blocks (a note is the same cloud; the frame a later note starts on is the engine's to round),
     // and two notes on a key at different places in the pattern are different clouds.
     let mut p = Project { tempo: 120.0, ..Project::default() };
-    let ch = p.add_channel(Channel { plugin: granular(&draws), volume: 1.0, ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin: granular(&draws), volume: 1.0, ..Channel::default() }).unwrap();
     p.patterns[0].notes = [(p.channels[ch].id, vec![Note { len: PPQ, ..Note::default() }, Note { start: PPQ * 2, len: PPQ, ..Note::default() }])].into();
     let p = Arc::new(p);
     let offline = render_offline(p.clone(), two_tones(), 44100, PlayMode::Pattern(0), 0.0);
@@ -770,7 +770,7 @@ fn feature_project() -> (Arc<Project>, Arc<SampleBank>) {
         [(PluginKind::Granular, &[60u8, 67][..]), (PluginKind::Strings, &[48, 55, 64]), (PluginKind::ToneGen, &[69])].into_iter().enumerate()
     {
         let plugin = Plugin { sample: "tones".into(), ..Plugin::new(kind) };
-        let ch = p.add_channel(Channel { plugin, insert: insert + 1, ..Channel::default() });
+        let ch = p.add_channel(Channel { plugin, insert: insert + 1, ..Channel::default() }).unwrap();
         let id = p.channels[ch].id;
         p.patterns[0].notes.insert(id, notes(keys));
     }

@@ -469,7 +469,21 @@ fn transport_mode(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---- channels ----
 
+/// Refuses `count` channels more, before anything is edited, when the rack has no room for all
+/// of them ([`loopcraft_project::Project::has_room_for_channels`]). Every command that adds
+/// channels asks it.
+pub(crate) fn room_in_rack(s: &Session, count: usize) -> Result<()> {
+    if s.project.has_room_for_channels(count) { Ok(()) } else { Err(rack_full()) }
+}
+
+/// What a channel the rack has no room for is refused with
+/// ([`loopcraft_project::Project::add_channel`] adds none).
+pub(crate) fn rack_full() -> Error {
+    Error::BadParam(format!("the channel rack holds {} channels at most", loopcraft_project::MAX_CHANNELS))
+}
+
 fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
+    room_in_rack(s, 1)?;
     let kind = plugin_kind(p, true)?;
     let mut plugin = Plugin::new(kind);
     if let Some(sample) = text(p, "sample") {
@@ -478,12 +492,14 @@ fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
     let name = text(p, "name").unwrap_or(kind.label()).chars().take(64).collect();
     // Filed under the group the rack shows, so it does not vanish as it is made.
     let group = s.view.rack.filter.clone().filter(|group| crate::steps::groups(&s.project).contains(&group.as_str())).unwrap_or_default();
-    let end = s.edit().add_channel(Channel { name, plugin, group, ..Channel::default() });
+    let was = channel_ids(s);
+    let end = s.edit().add_channel(Channel { name, plugin, group, ..Channel::default() }).ok_or_else(rack_full)?;
     // `at` gives it a row among the others: they move down to make room.
     let i = index(p, "at", end)?.min(end);
     if let Some(below) = s.edit().channels.get_mut(i..) {
         below.rotate_right(1);
     }
+    s.edit().follow_channels(&was);
     s.channel = i;
     let warnings = s.load_samples();
     Ok(json!({"channel": i, "id": s.project.channels.get(i).map(|c| c.id), "warnings": warnings}))
@@ -500,8 +516,10 @@ fn channel_remove(s: &mut Session, p: &Value) -> Result<Value> {
 /// their notes, their places in layers, their audio clips, and what drove them (automation clips
 /// and controller links).
 pub(crate) fn remove_channels(s: &mut Session, gone: &[u32]) {
+    let was = channel_ids(s);
     let project = s.edit();
     project.channels.retain(|c| !gone.contains(&c.id));
+    project.follow_channels(&was);
     for pat in &mut project.patterns {
         pat.notes.retain(|id, _| !gone.contains(id));
     }
@@ -522,12 +540,20 @@ pub(crate) fn remove_channels(s: &mut Session, gone: &[u32]) {
     crate::routing::retarget(s, |target| named(target).is_none_or(|id| !gone.contains(&id)));
 }
 
+/// The ids of the channels in rack order, for [`loopcraft_project::Project::follow_channels`]
+/// after an edit of the rack.
+pub(crate) fn channel_ids(s: &Session) -> Vec<u32> {
+    s.project.channels.iter().map(|c| c.id).collect()
+}
+
 fn channel_clone(s: &mut Session, p: &Value) -> Result<Value> {
+    room_in_rack(s, 1)?;
     let i = index(p, "channel", s.channel)?;
+    let was = channel_ids(s);
     let project = s.edit();
     let src = project.channels.get(i).ok_or_else(|| missing("channel", i))?.clone();
     let src_id = src.id;
-    let new = project.add_channel(src);
+    let new = project.add_channel(src).ok_or_else(rack_full)?;
     let new_id = project.channels.get(new).map_or(0, |c| c.id);
     for pat in &mut project.patterns {
         if let Some(notes) = pat.notes.get(&src_id).cloned() {
@@ -537,6 +563,7 @@ fn channel_clone(s: &mut Session, p: &Value) -> Result<Value> {
     // Next to its source, like the incumbent.
     let ch = project.channels.remove(new);
     project.channels.insert(i + 1, ch);
+    project.follow_channels(&was);
     s.channel = i + 1;
     Ok(json!({"channel": i + 1}))
 }
@@ -544,13 +571,16 @@ fn channel_clone(s: &mut Session, p: &Value) -> Result<Value> {
 fn channel_move(s: &mut Session, p: &Value) -> Result<Value> {
     let from = index(p, "channel", s.channel)?;
     let to = need(p, "to")? as usize;
-    let channels = &mut s.edit().channels;
+    let was = channel_ids(s);
+    let project = s.edit();
+    let channels = &mut project.channels;
     if from >= channels.len() {
         return Err(missing("channel", from));
     }
     let ch = channels.remove(from);
     let to = to.min(channels.len());
     channels.insert(to, ch);
+    project.follow_channels(&was);
     s.channel = to;
     Ok(json!({"channel": to}))
 }

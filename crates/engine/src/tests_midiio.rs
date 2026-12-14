@@ -1014,13 +1014,13 @@ fn written() -> Session {
     let mut p = Project { tempo: 120.0, swing: 1.0, ..Project::default() };
     let synth =
         |name: &str, settings: ChannelSettings| Channel { name: name.into(), plugin: Plugin::new(PluginKind::TripleOsc), settings, ..Channel::default() };
-    let layer = p.add_channel(Channel { volume: 1.0, pan: 1.0, ..synth("Layer", ChannelSettings::default()) });
+    let layer = p.add_channel(Channel { volume: 1.0, pan: 1.0, ..synth("Layer", ChannelSettings::default()) }).unwrap();
     let layer_id = p.channels[layer].id;
     // Two echoes a step apart at half the level each, an octave up, and a layer under it.
     let echo = ChannelSettings { echoes: 2.0, echo_time: 4.0, echo_feedback: 0.5, echo_pitch: 12.0, layer: vec![layer_id], ..ChannelSettings::default() };
-    let echoed = p.add_channel(synth("Echo", echo));
-    let arp = p.add_channel(synth("Arp", ChannelSettings { arp: 1.0, arp_rate: 4.0, arp_gate: 0.5, ..ChannelSettings::default() }));
-    let silent = p.add_channel(Channel { muted: true, ..synth("Silent", ChannelSettings::default()) });
+    let echoed = p.add_channel(synth("Echo", echo)).unwrap();
+    let arp = p.add_channel(synth("Arp", ChannelSettings { arp: 1.0, arp_rate: 4.0, arp_gate: 0.5, ..ChannelSettings::default() })).unwrap();
+    let silent = p.add_channel(Channel { muted: true, ..synth("Silent", ChannelSettings::default()) }).unwrap();
     let ids: Vec<u32> = p.channels.iter().map(|c| c.id).collect();
     let n = |start: u32, len: u32, key: u8| Note { start, len, key, vel: 1.0, ..Note::default() };
     let pattern = &mut p.patterns[0];

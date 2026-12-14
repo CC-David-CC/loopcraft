@@ -171,7 +171,7 @@ fn hat(open: bool, set: &[(&str, f32)]) -> Channel {
 fn project(channels: Vec<(Channel, Vec<Note>)>) -> Project {
     let mut p = Project { tempo: 120.0, channels: Vec::new(), ..Project::default() };
     for (channel, notes) in channels {
-        let ch = p.add_channel(channel);
+        let ch = p.add_channel(channel).unwrap();
         p.patterns[0].notes.insert(p.channels[ch].id, notes);
     }
     p

@@ -941,7 +941,8 @@ fn markers_to_pads(s: &mut Session, _: &Value) -> Result<Value> {
             pads += 1;
         }
     }
-    let channel = s.edit().add_channel(Channel { name, plugin, ..Channel::default() });
+    crate::commands::room_in_rack(s, 1)?;
+    let channel = s.edit().add_channel(Channel { name, plugin, ..Channel::default() }).ok_or_else(crate::commands::rack_full)?;
     s.channel = channel;
     Ok(json!({"channel": channel, "pads": pads}))
 }
@@ -1084,7 +1085,7 @@ mod tests {
         let wave = |phase: f32| (0..1000).map(|i| (i as f32 * 0.05 + phase).sin() * 0.25).collect();
         s.add_sample("vocal.wav", AudioBuffer { sample_rate: 8000, channels: vec![wave(0.0), wave(1.0)] });
         let plugin = Plugin { sample: "vocal.wav".into(), ..Plugin::new(PluginKind::Sampler) };
-        let i = s.edit().add_channel(Channel { plugin, ..Channel::default() });
+        let i = s.edit().add_channel(Channel { plugin, ..Channel::default() }).unwrap();
         s.channel = i;
         (s, dir, i)
     }

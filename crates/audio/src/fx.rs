@@ -15,7 +15,7 @@ use loopcraft_project::{
 use crate::analyser::Analyser;
 use crate::hosted::Hosts;
 use crate::impulse::Impulses;
-use crate::more::{Ctx, More, Song, run};
+use crate::more::{Ctx, Envelope, More, Song, run};
 use crate::{cost, cutoff_hz, key_ratio};
 
 enum State {
@@ -365,7 +365,15 @@ impl FxChain {
         }
     }
 
-    /// The level the Peak Controller in `slot` has followed its input to, as of the last block.
+    /// The Envelope Controller in `slot`, for the renderer to run over the notes of a block.
+    pub(crate) fn envelope(&mut self, slot: usize) -> Option<&mut Envelope> {
+        match self.slots.get_mut(slot) {
+            Some((_, State::More(More::Envelope(envelope)))) => Some(envelope),
+            _ => None,
+        }
+    }
+
+    /// The level the controller in `slot` has followed its input or its notes to, as of the last block.
     pub fn level(&self, slot: usize) -> Option<f32> {
         match self.slots.get(slot) {
             Some((_, State::More(more))) => more.level(),

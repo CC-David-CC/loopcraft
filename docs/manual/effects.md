@@ -66,6 +66,7 @@ for Q.
 | [Limiter](_generated/effects.md#limiter) | Gain into a ceiling |
 | [Maximizer](_generated/effects.md#maximizer) | Gain into a ceiling with a release time: the last effect on the master, to bring a mix up to its loudness |
 | [Peak Controller](_generated/effects.md#peak-controller) | Follows the level of its track and moves a knob or fader of your choice with it |
+| [Envelope Controller](_generated/effects.md#envelope-controller) | Runs an envelope on every note of a channel or of the pattern and moves a knob or fader of your choice with it |
 
 ### Look-ahead
 
@@ -99,6 +100,41 @@ Click **Link to…** again to stop waiting; right-click it to remove the link. W
 linked, it sets that control: moving the control by hand changes the stored value, which you hear
 again when the controller is switched off or unlinked. The link follows the controller and its
 target when effects or mixer tracks are moved, and is cleared when the target is deleted.
+
+### Envelope Controller
+
+The Envelope Controller changes nothing about the sound of its track either. Each note that
+triggers it starts an envelope, and the envelope moves one control somewhere else: a filter that
+opens on every note of a bass line, or a pad's fader that swells with each chord.
+
+Load it on any mixer track and link it with **Link to…** as you link a Peak Controller. **Trigger**
+chooses which notes start it: **Pattern** takes every note that plays, **Channel** only the notes of
+the channel picked under **Channel**. Click it for the channel rack's channels by number and name, or
+**None** (a long list scrolls); right-click it, as any knob, to automate it or link a controller to
+it. Commands and scripts set the same channel by its number in the rack, counting from 1, with
+0 for none, up to the last row a rack holds (16,777,216 channels). The choice follows its channel
+when channels are added, cloned, moved or deleted, even while its notes play, and becomes **None**
+when that channel is deleted. So do the points of an automation clip of **Channel**. Between two
+points, a clip passes the rows that lie between them in the rack as it is now; set the first
+point's curve to **Hold** to keep its channel until the next point. An LFO on such a clip, or a
+controller linked to **Channel**, also picks rack rows by number. Notes you play on the
+keyboard trigger it too, and a key you let go ends every note it played, a layer's, a transposed
+channel's or an arpeggio's step. In a performance, stopping a clip ends what its notes hold of the
+envelope.
+
+On each note the envelope rises in a straight line to the top in the time **Attack** sets, then
+falls towards **Sustain** and stays there while the note is held, and once every triggering note
+is let go falls back towards the bottom. Those two falls are curves that slow as they arrive:
+**Decay** and **Release** set how fast they fall, not how long they take. After the time either one
+shows, about a third of the way (37 percent) is still to go; after three times as long, a twentieth;
+after five times as long, the fall is all but done. For a pluck or a duck that is back within a beat,
+set Decay or Release to a fifth of the beat or less. A note that starts while the envelope is still
+moving starts it again from where it is. A note that is already held when the controller begins to
+listen (it is added, or set to another channel) neither opens it nor holds it: the next note that
+starts opens it, and it holds only while notes it heard start are held.
+**Base** is where the linked control stands with no note playing, and **Amount** how far the top of
+the envelope moves it from there, down when negative. The presets **Filter Pluck**, **Chord Swell**,
+**Note Duck** and **Gate** are starting points.
 
 ## Colour
 
@@ -201,10 +237,16 @@ you change it.
 
 ## Known limits
 
-- A Peak Controller drives one control, and not the tempo. Its target follows the level one audio
-  block late (a few milliseconds).
-- A saved mixer track state (`.loopmix`) and a copy of a track to another do not keep a Peak
-  Controller's link.
+- A Peak or Envelope Controller drives one control, and not the tempo. Its target follows the level
+  or the envelope one audio block late (a few milliseconds), and an automation clip or another
+  controller that moves its Base or Amount takes effect a block late too. Switched off, by hand, by
+  an automation clip or by another controller, a controller leaves its target as the target is
+  stored or automated from the next block on, and switched on it drives it again from the next block.
+  An Envelope Controller that is switched off still follows its notes, so switched back on it
+  drives its target from where its envelope has got to in the meantime.
+- An Envelope Controller is not triggered by audio clips.
+- A saved mixer track state (`.loopmix`) and a copy of a track to another do not keep a Peak or
+  Envelope Controller's link.
 - Automating a Maximizer's look-ahead or its on/off switch moves its track out of time with the
   others while the automation plays. A Maximizer with look-ahead placed before a sidechained
   Compressor on the same track makes the compressor react early by the look-ahead.
@@ -214,4 +256,4 @@ you change it.
 - The Stutter was given its automation clip for this manual but not played under it, and the
   Vocoder was not tried with a carrier from a sidechain send.
 - The effects were checked by loading them and setting their parameters, not by ear. The look-ahead,
-  the delay compensation and the Peak Controller were checked by measuring rendered audio.
+  the delay compensation and the Peak and Envelope Controllers were checked by measuring rendered audio.

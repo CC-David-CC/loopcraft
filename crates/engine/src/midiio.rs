@@ -1118,7 +1118,8 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
     for part in parts {
         let channel = channel_for(&part, font.map(|font| (o.soundfont.as_str(), font)), r);
         let (kind, kit) = (channel.plugin.kind, channel.plugin.kind == PluginKind::DrumMachine);
-        let index = project.add_channel(channel);
+        // (A new project has room for every part; the open one was asked for it first.)
+        let Some(index) = project.add_channel(channel) else { break };
         let id = project.channels.get(index).map_or(0, |c| c.id);
         let followed = part.follows.and_then(|(source, state)| Some(feeds.get(&source)?.curves(state)));
         // The modulation wheel moves the instrument's parameter for it, if it has one; else it is counted.
@@ -1315,6 +1316,10 @@ fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
     }
     if o.mode == Mode::IntoPattern {
         return into_pattern(s, parts, &feeds, o, r);
+    }
+    // A channel a part: all of them fit the rack, or none is added.
+    if o.mode != Mode::NewProject {
+        crate::commands::room_in_rack(s, parts.len())?;
     }
     let merged = parts.iter_mut().map(|part| part.settle(&feeds)).sum();
     r.lost("controller changes of MIDI channels merged into a channel that follows another's", merged);

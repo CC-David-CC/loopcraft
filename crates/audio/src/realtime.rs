@@ -19,9 +19,10 @@
 
 use std::sync::{Arc, Mutex, TryLockError};
 
-use loopcraft_project::{Bars, ClipSource, EffectSlot, Plugin, PluginKind, Project, Target, peak_controller as pk};
+use loopcraft_project::{Bars, ClipSource, EffectSlot, Plugin, PluginKind, Project, Target};
 
 use crate::fx::{FxChain, kinds};
+use crate::more::Envelope;
 use crate::pdc::{Pdc, Plan};
 use crate::perform::Lane;
 use crate::{Impulses, LeadIn, Load, Renderer, SampleBank, automation_at, sane_rate};
@@ -40,8 +41,9 @@ const FADE: usize = 64;
 /// it each of those, however short, would cost a block whenever it fell on the callback's start.
 const SPINS: usize = 2000;
 
-/// (pattern, local range start and end, local→song shift): a stretch of a pattern a block plays.
-pub(crate) type Span = (usize, f64, f64, f64);
+/// (pattern, local range start and end, local→song shift, performance lane from 1, or 0 for the
+/// song's): a stretch of a pattern a block plays.
+pub(crate) type Span = (usize, f64, f64, f64, usize);
 /// (channel, block frame, key to reach, frames it takes): a slide note a block starts.
 pub(crate) type Slide = (usize, usize, f32, f64);
 
@@ -85,13 +87,12 @@ fn bounds(project: &Project) -> (usize, usize) {
     (round(spans), round(spans.saturating_mul(slides)))
 }
 
-/// The Peak Controllers of `project` that drive something: each with its mixer track, its slot
-/// and what it drives.
-fn controllers(project: &Project) -> impl Iterator<Item = (usize, usize, &EffectSlot, &Target)> {
+/// The controllers (Peak and Envelope) of `project` that are linked to something, on or off (an
+/// automation clip may switch them): each with its mixer track, its slot, the indexes of its base
+/// and amount, and what it drives.
+fn controllers(project: &Project) -> impl Iterator<Item = (usize, usize, &EffectSlot, (usize, usize), &Target)> {
     let slots = project.mixer.iter().enumerate().flat_map(|(i, insert)| insert.effects.iter().enumerate().map(move |(n, slot)| (i, n, slot)));
-    slots
-        .filter(|(_, _, slot)| slot.enabled && slot.plugin.kind == PluginKind::PeakController)
-        .filter_map(|(i, n, slot)| Some((i, n, slot, slot.link.as_ref()?)))
+    slots.filter_map(|(i, n, slot)| Some((i, n, slot, slot.plugin.kind.controller()?, slot.link.as_ref()?)))
 }
 
 /// The channels, mixer and tempo of a project with the automation under the playhead and what
@@ -103,6 +104,9 @@ pub(crate) struct Live {
     pub project: Project,
     /// The copy holds values of the last block's automation.
     moved: bool,
+    /// What each controller of the project drives this block (`None`: nothing), worked out before
+    /// the copy is put back; made as long as the project has controllers.
+    driven: Vec<Option<f32>>,
 }
 
 impl Live {
@@ -132,8 +136,29 @@ impl Live {
                     plugin.params.push(plugin.get(missing));
                 }
             }
-            Live { project: copy, moved: false }
+            Live { project: copy, moved: false, driven: Vec::with_capacity(controllers(project).count()) }
         })
+    }
+
+    /// Takes over from `old`, the copy of the project before this one, what each controller that is
+    /// still there was driven by as the last block left it: whether it is on, its Base and its
+    /// Amount ([`Live::automate`] reads them so). Without, the next block would read them as they
+    /// are stored, and a controller automation has switched off would drive its target for a block.
+    /// Nothing is allocated.
+    fn carry(&mut self, old: &Live) {
+        for slot in self.project.mixer.iter_mut().flat_map(|insert| &mut insert.effects) {
+            let Some((base, amount)) = slot.plugin.kind.controller() else { continue };
+            let mut olds = old.project.mixer.iter().flat_map(|insert| &insert.effects);
+            let Some(was) = olds.find(|was| was.instance == slot.instance && was.plugin.kind == slot.plugin.kind) else { continue };
+            slot.enabled = was.enabled;
+            for param in [base, amount] {
+                if let (Some(value), Some(was)) = (slot.plugin.params.get_mut(param), was.plugin.params.get(param)) {
+                    *value = *was;
+                }
+            }
+            // What the copy holds is not what is stored: the next block puts that back first.
+            self.moved = true;
+        }
     }
 
     /// Puts back everything automation can write ([`Project::apply_automation`]) as `stored` has it.
@@ -163,11 +188,25 @@ impl Live {
 
     /// Writes into the copy what drives `stored` (the project this is the copy of) as a block
     /// starts: its automation at song position `pos` (`None` while no song plays), then what each
-    /// Peak Controller makes of the level its chain in `fx` followed up to the end of the block
-    /// before. So a controller moves its target one block after the sound that moved it: the
-    /// block is what it takes for a level to get from one mixer track to another, whatever the
-    /// order they render in. Whether anything was written: without, the block reads `stored` itself.
+    /// controller makes of the level its chain in `fx` followed (a Peak Controller its sound, an
+    /// Envelope Controller its notes) up to the end of the block before. So a controller moves its
+    /// target one block after the sound or note that moved it: the block is what it takes for a
+    /// level to get from one mixer track to another, whatever the order they render in. Whether it
+    /// is on, its Base and its Amount are read as the block before left them in the copy
+    /// (automation and the other controllers included), so switching it on or off, or moving its
+    /// Base or Amount, takes one block too, whatever drives it and whatever the order of the
+    /// controllers in the mixer. Whether anything was written: without, the block reads `stored`
+    /// itself.
     pub fn automate(&mut self, stored: &Project, pos: Option<f64>, fx: &[FxChain]) -> bool {
+        self.driven.clear();
+        for (insert, slot, _, (base, amount), _) in controllers(stored) {
+            let level = fx.get(insert).and_then(|chain| chain.level(slot));
+            let live = self.project.mixer.get(insert).and_then(|live| live.effects.get(slot)).filter(|live| live.enabled);
+            let value = level.zip(live).map(|(level, live)| live.plugin.get(base) + live.plugin.get(amount) * level).filter(|value| value.is_finite());
+            if self.driven.len() < self.driven.capacity() {
+                self.driven.push(value);
+            }
+        }
         if std::mem::take(&mut self.moved) {
             self.restore(stored);
         }
@@ -175,9 +214,8 @@ impl Live {
             self.project.apply_automation(target, value);
             self.moved = true;
         }
-        for (insert, slot, effect, target) in controllers(stored) {
-            let Some(level) = fx.get(insert).and_then(|chain| chain.level(slot)) else { continue };
-            let value = effect.plugin.get(pk::BASE) + effect.plugin.get(pk::AMOUNT) * level;
+        for ((.., target), value) in controllers(stored).zip(&self.driven) {
+            let Some(value) = value else { continue };
             self.project.apply_automation(target, value.clamp(0.0, 1.0));
             self.moved = true;
         }
@@ -213,16 +251,50 @@ pub struct Staged {
     rate: Option<(f32, Arc<Impulses>)>,
     /// The performance lanes, one per playlist track of the project.
     lanes: Option<Vec<Lane>>,
+    /// Whether the project has an Envelope Controller, and the ids of its channels in order: the
+    /// gates of the channels that are gone are let go of ([`Renderer::enveloping`]).
+    rack: Option<(bool, Vec<u32>)>,
+    /// Where each Envelope Controller is now and where it was ([`Basis::moved`]), and the room
+    /// [`Renderer::install`] reads their envelopes into before the chains change under them.
+    envelopes: (Vec<Moved>, Vec<Envelope>),
 }
 
+/// An Envelope Controller's mixer track and slot in the project staged, and in the one before
+/// (`None`: it is new, or a copy).
+type Moved = ((usize, usize), Option<(usize, usize)>);
+
 impl Basis {
+    /// Finds each Envelope Controller of `project` in the renderer's project by which effect it is
+    /// ([`EffectSlot::instance`]), wherever the edit has taken it: another slot, another mixer track.
+    fn moved(&self, project: &Project) -> (Vec<Moved>, Vec<Envelope>) {
+        fn controllers(project: &Project) -> impl Iterator<Item = ((usize, usize), u64)> + '_ {
+            let slots = project.mixer.iter().enumerate().flat_map(|(i, insert)| insert.effects.iter().enumerate().map(move |(n, slot)| ((i, n), slot)));
+            slots.filter(|(_, slot)| slot.plugin.kind == PluginKind::EnvelopeController).map(|(at, slot)| (at, slot.instance))
+        }
+        let mut before: Vec<(Option<(usize, usize)>, u64)> = controllers(&self.project).map(|(at, instance)| (Some(at), instance)).collect();
+        let moved: Vec<Moved> = controllers(project)
+            .map(|(at, instance)| {
+                // Each is found once: a copy that slipped through as the same effect starts afresh.
+                let was = before.iter_mut().find(|(was, of)| was.is_some() && *of == instance).and_then(|(was, _)| was.take());
+                (at, was)
+            })
+            .collect();
+        let room = Vec::with_capacity(moved.len());
+        (moved, room)
+    }
+
     /// Makes `project` ready to play: the effect chains of the inserts whose effects are not the
     /// ones before, the scratch if it needs other sizes, the copy automation writes to. This
     /// allocates and takes its time, so call it while not holding the renderer.
     pub fn stage(&self, project: Arc<Project>) -> Staged {
         let (fx, pdc, scratch) = self.fit(&project, self.rate);
         let lanes = Some(vec![Lane::default(); project.tracks.len()]);
-        Staged { fx, pdc, scratch, rate: None, lanes, project: Some((project.clone(), Live::of(&project), project.bars())) }
+        let enveloping = project.mixer.iter().flat_map(|insert| &insert.effects).any(|slot| slot.plugin.kind == PluginKind::EnvelopeController);
+        let mut ids: Vec<u32> = if enveloping { project.channels.iter().map(|ch| ch.id).collect() } else { Vec::new() };
+        ids.sort_unstable();
+        let rack = Some((enveloping, ids));
+        let envelopes = self.moved(&project);
+        Staged { fx, pdc, scratch, rate: None, lanes, rack, envelopes, project: Some((project.clone(), Live::of(&project), project.bars())) }
     }
 
     /// Makes the renderer ready for an output at `rate`: every effect chain and the impulse
@@ -232,7 +304,8 @@ impl Basis {
         let (fx, pdc, scratch) = self.fit(&self.project, rate);
         let impulses =
             if self.impulses.rate() == rate { self.impulses.clone() } else { Arc::new(Impulses::build(&self.project, &self.bank, rate, &self.impulses)) };
-        Staged { fx, pdc, scratch, rate: Some((rate, impulses)), project: None, lanes: None }
+        let envelopes = self.moved(&self.project);
+        Staged { fx, pdc, scratch, rate: Some((rate, impulses)), project: None, lanes: None, rack: None, envelopes }
     }
 
     fn fit(&self, project: &Project, rate: f32) -> (Vec<FxChain>, Option<Pdc>, Option<Scratch>) {
@@ -242,7 +315,8 @@ impl Basis {
         }
         let chain = |i: usize| {
             let (now, before) = (effects(project, i), effects(&self.project, i));
-            // The renderer's chain keeps its memory while it is still the right one.
+            // The renderer's chain keeps its memory while it is still the right one. (Its Envelope
+            // Controllers are put where they have moved to whatever the chain: [`Renderer::install`].)
             let kept = rate == self.rate && i < self.inserts && kinds(now).eq(kinds(before));
             if kept { FxChain::default() } else { FxChain::new(now, rate) }
         };
@@ -302,11 +376,35 @@ impl Renderer {
             self.sample_rate = *rate;
             std::mem::swap(&mut self.impulses, impulses);
             self.retain_voices(|_| false);
+            // What the Envelope Controllers heard of those notes ends with them.
+            self.gates.clear();
+        }
+        // Where each Envelope Controller stands, read before the chains change under it.
+        let (moved, envelopes) = &mut staged.envelopes;
+        envelopes.clear();
+        for (_, was) in moved.iter() {
+            let envelope = was.and_then(|(insert, slot)| self.fx.get_mut(insert)?.envelope(slot).copied()).unwrap_or_default();
+            if envelopes.len() < envelopes.capacity() {
+                envelopes.push(envelope);
+            }
         }
         if let Some((project, live, bars)) = &mut staged.project {
+            // The same project again (a command that changed nothing) keeps the copy as the last
+            // block left it; another takes over what drove its controllers there.
+            if !Arc::ptr_eq(&self.project, project) || self.live.is_none() {
+                if let (Some(new), Some(old)) = (live.as_mut(), self.live.as_ref()) {
+                    new.carry(old);
+                }
+                std::mem::swap(&mut self.live, live);
+            }
             std::mem::swap(&mut self.project, project);
-            std::mem::swap(&mut self.live, live);
             std::mem::swap(&mut self.bars, bars);
+        }
+        // The notes the Envelope Controllers hear are kept only while there is one, and those of
+        // a channel that is gone are heard no more.
+        if let Some((enveloping, ids)) = &staged.rack {
+            self.enveloping = *enveloping;
+            self.gates.retain(|g| *enveloping && ids.binary_search(&g.id).is_ok());
         }
         if let Some(lanes) = &mut staged.lanes {
             // What a lane plays or waits for carries over, while that clip is still on its track.
@@ -321,6 +419,12 @@ impl Renderer {
             std::mem::swap(new, own);
         }
         std::mem::swap(&mut self.fx, &mut staged.fx);
+        // Each Envelope Controller stands where it stood, wherever it has moved; a new one at rest.
+        for (((insert, slot), _), envelope) in moved.iter().zip(envelopes.iter()) {
+            if let Some(at) = self.fx.get_mut(*insert).and_then(|chain| chain.envelope(*slot)) {
+                *at = *envelope;
+            }
+        }
         if let Some(pdc) = &mut staged.pdc {
             std::mem::swap(&mut self.pdc, pdc);
         }
@@ -344,7 +448,7 @@ impl Renderer {
             + mix.waiting.capacity()
             + mix.spans.capacity()
             + mix.slides.capacity();
-        let notes = self.voices.capacity() + self.events.capacity() + self.chord.capacity() + self.clicks.capacity();
+        let notes = self.voices.capacity() + self.events.capacity() + self.chord.capacity() + self.clicks.capacity() + self.gates.capacity();
         scratch + notes + self.fx.capacity() + self.peaks.capacity() + self.scope.capacity()
     }
 

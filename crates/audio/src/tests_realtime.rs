@@ -18,15 +18,15 @@ pub(super) fn busy() -> (Arc<Project>, Arc<SampleBank>) {
     for (id, value) in [("arp", 1.0), ("arp_range", 2.0), ("echoes", 2.0), ("echo_pan", 0.5)] {
         assert!(pluck.settings.set(id, value), "{id}");
     }
-    let pluck = p.add_channel(pluck);
+    let pluck = p.add_channel(pluck).unwrap();
     let chord = |start: u32| [57, 60, 64].map(|key| Note { key, start, len: 192, ..Note::default() });
     p.patterns[0].notes.insert(p.channels[pluck].id, chord(0).into_iter().chain(chord(384)).collect());
-    let osc = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() });
+    let osc = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() }).unwrap();
     p.patterns[0].notes.insert(p.channels[osc].id, (0..8).map(|b| Note { key: 45, start: b * 96, len: 48, ..Note::default() }).collect());
     let mut plugin = Plugin { sample: "tone".into(), ..Plugin::new(PluginKind::Sampler) };
     plugin.set(sampler::STRETCH, 1.0);
     plugin.set(sampler::TEMPO, 120.0);
-    let audio = p.add_channel(Channel { plugin, insert: 2, ..Channel::default() });
+    let audio = p.add_channel(Channel { plugin, insert: 2, ..Channel::default() }).unwrap();
     let mut reverb = Plugin::new(PluginKind::Convolution);
     reverb.set(cv::DECAY, 0.4);
     p.mixer[1].effects =
@@ -189,7 +189,7 @@ fn a_staged_project_swaps_in_without_the_render_making_anything() {
     let mut edited = (*project).clone();
     edited.mixer[5].effects.push(EffectSlot { plugin: Plugin::new(PluginKind::Delay), ..EffectSlot::default() });
     edited.mixer.push(Default::default());
-    edited.add_channel(Channel { insert: 5, ..Channel::default() });
+    edited.add_channel(Channel { insert: 5, ..Channel::default() }).unwrap();
     edited.clips.extend((0..40).map(|track| Clip {
         track,
         start: 0,
@@ -223,7 +223,7 @@ fn droning() -> Mutex<Renderer> {
     // FM with no modulation: a sine.
     let mut plugin = Plugin::new(PluginKind::Fm);
     plugin.set(1, 0.0);
-    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() }).unwrap();
     let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 48000.0);
     r.note_on(ch, 33, 1.0);
     Mutex::new(r)

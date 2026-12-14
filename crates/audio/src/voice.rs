@@ -546,6 +546,9 @@ pub(crate) struct Voice {
     /// The performance lane (playlist track) whose launched clip started it, counted from 1; 0
     /// for every other note ([`crate::perform`]).
     pub lane: usize,
+    /// The order its note was started in, which the Envelope Controllers know it by (the
+    /// renderer's gate of it); 0 for a voice no controller hears (an audio clip's).
+    pub cue: u64,
     /// Frames until another note cuts it off (mono, a cut group, the polyphony limit).
     choke: f64,
     env: Option<Env>,
@@ -786,6 +789,7 @@ impl Voice {
             gate,
             played: None,
             lane: 0,
+            cue: 0,
             choke: f64::INFINITY,
             env,
             fade: None,
@@ -960,6 +964,12 @@ impl Voice {
     /// Whether the note has started and is still held at block frame `at`.
     pub fn held_at(&self, at: usize) -> bool {
         self.fade.is_none() && self.delay <= at && self.delay as f64 + self.gate.min(self.choke) > at as f64
+    }
+
+    /// The block frame where another note cuts it off (a choke or a fade out), or infinity.
+    pub fn cut_at(&self) -> f64 {
+        let faded = self.fade.map_or(f64::INFINITY, |(gain, dec)| if dec > 0.0 { f64::from((gain - 1.0).max(0.0) / dec) } else { 0.0 });
+        self.delay as f64 + self.choke.min(faded).max(0.0)
     }
 
     /// Cuts the note off at block frame `at`, with the fade of a fast release; a note that starts

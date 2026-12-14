@@ -70,14 +70,19 @@ impl Hosted for Touched {
     }
 }
 
+/// The loads of the plugin with uid [`COUNTED`], which only the test that counts them uses: the
+/// other tests load theirs at the same time.
 static LOADS: AtomicUsize = AtomicUsize::new(0);
+const COUNTED: u64 = 77;
 
 struct Stand;
 
 impl Loader for Stand {
     fn load(&self, entry: &Entry, _state: &[u8], _rate: f32, max_block: usize) -> Result<Box<dyn Hosted>, String> {
         assert_eq!(max_block, hosted::MAX_BLOCK);
-        LOADS.fetch_add(1, Ordering::SeqCst);
+        if entry.uid == COUNTED {
+            LOADS.fetch_add(1, Ordering::SeqCst);
+        }
         match entry.id.as_str() {
             "held" => Ok(Box::new(Held(Vec::new()))),
             "half" => Ok(Box::new(Half)),
@@ -156,7 +161,9 @@ fn a_hosted_effect_works_on_its_track_and_one_that_does_not_load_passes_the_soun
 
 #[test]
 fn a_held_note_ends_with_its_note_off_and_the_copies_survive_a_new_build() {
-    let p = Arc::new(project());
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("held", COUNTED), true);
+    let p = Arc::new(p);
     let mut r = Renderer::new(p.clone(), Arc::new(SampleBank::new()), 8000.0);
     let mut out = vec![0.0; 2 * 256];
     r.note_on(0, 60, 1.0);
@@ -169,13 +176,182 @@ fn a_held_note_ends_with_its_note_off_and_the_copies_survive_a_new_build() {
     let before = LOADS.load(Ordering::SeqCst);
     let rebuilt = Hosts::build(&p, 8000.0, &r.hosts());
     assert_eq!(LOADS.load(Ordering::SeqCst), before, "a build keeps the copies it can");
-    assert!(Arc::ptr_eq(rebuilt.get(1).unwrap(), r.hosts().get(1).unwrap()));
+    assert!(Arc::ptr_eq(rebuilt.get(COUNTED).unwrap(), r.hosts().get(COUNTED).unwrap()));
     let _ = Hosts::build(&p, 16000.0, &r.hosts());
     assert_eq!(LOADS.load(Ordering::SeqCst), before + 1, "a new rate loads it again");
 
     let mut stored = (*p).clone();
     assert_eq!(r.hosts().store(&mut stored), 1);
     assert_eq!(stored.channels[0].plugin.hosted.as_ref().unwrap().state_bytes(), vec![0]);
+}
+
+#[test]
+fn a_key_let_go_while_its_instrument_was_busy_leaves_no_note_held() {
+    use loopcraft_project::envelope_controller as ev;
+    // The stand-in instrument and an Envelope Controller that follows its notes.
+    let mut p = project();
+    let mut envelope = Plugin::new(PluginKind::EnvelopeController);
+    for (param, value) in [(ev::ATTACK, 1.0), (ev::DECAY, 1.0), (ev::SUSTAIN, 1.0), (ev::RELEASE, 5.0)] {
+        envelope.set(param, value);
+    }
+    p.mixer[3].effects = vec![EffectSlot { plugin: envelope, ..EffectSlot::default() }];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    let level = |r: &Renderer| r.fx.get(3).and_then(|chain| chain.level(0)).unwrap_or(f32::NAN);
+    let mut out = vec![0.0; 2 * 256];
+    let shared = r.hosts().get(1).cloned();
+    let Some(shared) = shared else { panic!("the stand-in is loaded") };
+
+    // A key pressed and let go while the instrument's editor holds it: the note is never handed
+    // to it, and once it is free again it plays nothing.
+    {
+        let _busy = shared.lock().unwrap();
+        r.note_on(0, 60, 1.0);
+        r.render(&mut out);
+        r.render(&mut out);
+        r.note_off(0, 60);
+    }
+    for _ in 0..10 {
+        r.render(&mut out);
+    }
+    assert!(out.iter().all(|s| *s == 0.0), "no note is left held");
+    assert!(r.pending.is_empty());
+    assert!(level(&r) < 0.01, "and the controller let go: {}", level(&r));
+
+    // A key it was handed while free, let go while busy: it is let go of once it is free.
+    r.note_on(0, 62, 1.0);
+    r.render(&mut out);
+    assert!(out[0] > 0.0 && level(&r) > 0.5, "it sounds and the controller follows");
+    {
+        let _busy = shared.lock().unwrap();
+        r.render(&mut out);
+        r.note_off(0, 62);
+        r.render(&mut out);
+    }
+    for _ in 0..10 {
+        r.render(&mut out);
+    }
+    assert!(out.iter().all(|s| *s == 0.0) && r.pending.is_empty(), "its note off reached it");
+    assert!(level(&r) < 0.01, "{}", level(&r));
+}
+
+/// [`project`] with an Envelope Controller on mixer track 3 that follows every note within
+/// milliseconds, and its level after the last block.
+fn enveloped() -> (Project, fn(&Renderer) -> f32) {
+    use loopcraft_project::envelope_controller as ev;
+    let mut p = project();
+    let mut envelope = Plugin::new(PluginKind::EnvelopeController);
+    for (param, value) in [(ev::ATTACK, 1.0), (ev::DECAY, 1.0), (ev::SUSTAIN, 1.0), (ev::RELEASE, 5.0)] {
+        envelope.set(param, value);
+    }
+    p.mixer[3].effects = vec![EffectSlot { plugin: envelope, ..EffectSlot::default() }];
+    (p, |r: &Renderer| r.fx.get(3).and_then(|chain| chain.level(0)).unwrap_or(f32::NAN))
+}
+
+/// Renders a block of 256 frames of `r`: whether the instrument still sounds at its end.
+fn sounds(r: &mut Renderer) -> bool {
+    let mut out = vec![0.0; 2 * 256];
+    r.render(&mut out);
+    out.last().is_some_and(|s| *s != 0.0)
+}
+
+#[test]
+fn a_hosted_note_and_its_controller_let_go_together_whatever_the_tempo_does() {
+    // A beat-long note at 120 BPM (half a second); a quarter of a second in, the tempo halves, so
+    // the quarter it has left takes half a second: it ends at 0.75 s, the instrument's and the
+    // controller's alike.
+    let (mut p, level) = enveloped();
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Placed { start: 0, len: 4 * STEP, vel: 1.0, ..Placed::default() }]);
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 8000.0);
+    r.play();
+    let secs = |n: usize| (n * 256) as f64 / 8000.0;
+    let mut n = 0;
+    while secs(n) < 0.25 {
+        sounds(&mut r);
+        n += 1;
+    }
+    r.set_project(Arc::new(Project { tempo: 60.0, ..p }));
+    let mut heard = Vec::new();
+    while secs(n) < 1.0 {
+        let on = sounds(&mut r);
+        n += 1;
+        heard.push((secs(n), on, level(&r)));
+    }
+    for (t, on, level) in heard {
+        assert_eq!(on, level > 0.5, "at {t} s the instrument {} and the controller is at {level}", if on { "sounds" } else { "is silent" });
+        assert_eq!(on, t < 0.75, "at {t} s");
+    }
+}
+
+#[test]
+fn a_hosted_note_and_its_controller_let_go_where_a_launched_clip_is_cut() {
+    use loopcraft_project::perform::{LaunchMode, Quantize};
+    let (mut p, level) = enveloped();
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Placed { start: 0, len: 3 * PPQ, vel: 1.0, ..Placed::default() }]);
+    p.clips = vec![loopcraft_project::Clip {
+        track: 0,
+        start: 0,
+        len: 4 * PPQ,
+        offset: 0,
+        source: loopcraft_project::ClipSource::Pattern { index: 0 },
+        muted: false,
+        group: 0,
+        audio: Default::default(),
+    }];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    r.mode = PlayMode::Song;
+    r.perform(true, 0.0);
+    assert!(r.launch(0, Some(0), LaunchMode::Gate, Quantize::None).is_some());
+    r.play();
+    for _ in 0..8 {
+        sounds(&mut r);
+    }
+    assert!(sounds(&mut r) && level(&r) > 0.9, "held: {}", level(&r));
+    r.release(0, 0);
+    sounds(&mut r);
+    assert!(!sounds(&mut r), "the instrument lets go with the clip");
+    assert!(level(&r) < 0.05, "and so does the controller: {}", level(&r));
+    assert!(r.pending.is_empty());
+}
+
+#[test]
+fn a_clip_cut_while_its_instrument_is_busy_leaves_no_note_held() {
+    use loopcraft_project::perform::{LaunchMode, Quantize};
+    let (mut p, level) = enveloped();
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Placed { start: 0, len: 3 * PPQ, vel: 1.0, ..Placed::default() }]);
+    p.clips = vec![loopcraft_project::Clip {
+        track: 0,
+        start: 0,
+        len: 4 * PPQ,
+        offset: 0,
+        source: loopcraft_project::ClipSource::Pattern { index: 0 },
+        muted: false,
+        group: 0,
+        audio: Default::default(),
+    }];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    let Some(shared) = r.hosts().get(1).cloned() else { panic!("the stand-in is loaded") };
+    r.mode = PlayMode::Song;
+    r.perform(true, 0.0);
+    assert!(r.launch(0, Some(0), LaunchMode::Gate, Quantize::None).is_some());
+    // The clip's note is due while the instrument's editor holds it, and the clip is cut before
+    // it is free again: the note is never handed to it.
+    {
+        let _busy = shared.lock().unwrap();
+        r.play();
+        for _ in 0..4 {
+            sounds(&mut r);
+        }
+        r.release(0, 0);
+        sounds(&mut r);
+        sounds(&mut r);
+    }
+    let heard: Vec<bool> = (0..10).map(|_| sounds(&mut r)).collect();
+    assert!(heard.iter().all(|on| !on), "no note is left held: {heard:?}");
+    assert!(r.pending.is_empty());
+    assert!(level(&r) < 0.01, "and the controller let go: {}", level(&r));
 }
 
 #[test]
@@ -186,7 +362,7 @@ fn a_plugin_that_reports_a_delay_is_made_up_for_on_the_paths_beside_it() {
     // one straight through track 2.
     p.channels[0].insert = 1;
     p.mixer[1].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("late", 3), false), ..EffectSlot::default() });
-    let other = p.add_channel(Channel { plugin: Plugin::of_hosted(entry("held", 4), true), volume: 1.0, insert: 2, ..Channel::default() });
+    let other = p.add_channel(Channel { plugin: Plugin::of_hosted(entry("held", 4), true), volume: 1.0, insert: 2, ..Channel::default() }).unwrap();
     for ch in [0, other] {
         let id = p.channels[ch].id;
         p.patterns[0].notes.insert(id, vec![Placed { start: 2 * STEP, len: STEP, vel: 1.0, ..Placed::default() }]);

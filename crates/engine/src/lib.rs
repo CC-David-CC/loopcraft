@@ -666,8 +666,10 @@ impl Session {
         }
         // A command that took the project to edit and left it as it was has changed nothing: no
         // undo step, no unsaved work. (The whole project is compared, but only after the copy the
-        // edit made of it anyway, and only as far as the first difference.)
-        if !Arc::ptr_eq(&before, &self.project) && *before == *self.project {
+        // edit made of it anyway, and only as far as the first difference.) Effects that are the
+        // same but not the same ones (a paste over its like, a copy moved past its original) are
+        // a change: the renderer tells them apart.
+        if !Arc::ptr_eq(&before, &self.project) && *before == *self.project && loopcraft_project::same_effects(&before, &self.project) {
             self.project = before.clone();
         }
         if !Arc::ptr_eq(&before, &self.project) {

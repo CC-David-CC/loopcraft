@@ -185,6 +185,21 @@ pub fn menu_entry(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, item: &str, l
     button.clicked()
 }
 
+/// A row `item` of a long list in an open menu that makes only the rows in sight
+/// (`ScrollArea::show_rows`): a [`menu_item`] whose keyboard the list moves itself
+/// ([`focus::Menu::Row`]). Lay it out under an id of the row's own (`Ui::push_id`), so that it
+/// keeps the keyboard as the list scrolls. Returns its response.
+pub fn list_item(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, item: &str, label: &str) -> Response {
+    let row = menu_row(ui, MenuRow::new(label), Sense::click());
+    app.register_in(ui, &format!("{menu}.{item}"), row.rect);
+    access(app, ui, row.id, |node| node.set_role(Role::MenuItem));
+    app.focus.entry(&row, label, focus::Menu::Row);
+    if row.clicked() {
+        ui.close();
+    }
+    row
+}
+
 /// The entry `entry` of an open menu opens a submenu (it is what [`sub_menu`] gave back there):
 /// registers it as `id`, and tells the keyboard of it.
 pub fn submenu(app: &mut LoopcraftApp, ui: &Ui, id: &str, label: &str, entry: &Response) {
