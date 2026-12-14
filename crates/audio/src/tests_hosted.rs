@@ -781,6 +781,37 @@ fn hosted_plugins_are_told_where_each_part_of_a_block_actually_starts() {
     }
 }
 
+#[test]
+fn an_export_that_ends_inside_a_block_tells_hosted_plugins_the_song_stopped_from_its_last_frame() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip, TEMPO_RANGE};
+    // A bar held at 60 BPM by a tempo clip (the project is at 120): four seconds, 32000 frames at
+    // 8 kHz, which ends 256 frames into the export's 32nd block of 1024.
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 68), true);
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("clock", 69), false), ..EffectSlot::default() });
+    let sixty = (60.0 - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
+    p.automation.push(AutomationClip { target: Target::Tempo, points: vec![AutoPoint::at(0, sixty)], ..AutomationClip::default() });
+    for (track, source) in [ClipSource::Pattern { index: 0 }, ClipSource::Automation { index: 0 }].into_iter().enumerate() {
+        p.clips.push(Clip { track, start: 0, len: 4 * PPQ, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    }
+    let out = render_offline(Arc::new(p), Arc::new(SampleBank::new()), 8000, PlayMode::Song, 1.0);
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    for uid in [68, 69] {
+        let parts = clocked(uid);
+        assert_eq!(parts.iter().map(|(frames, _)| frames).sum::<usize>(), out.frames(), "every frame, once");
+        let played = parts.iter().take_while(|(_, t)| t.playing).count();
+        let (Some((last, playing)), Some((rest, stopped))) = (played.checked_sub(1).and_then(|n| parts.get(n)), parts.get(played)) else {
+            panic!("it plays, then stops: {parts:?}");
+        };
+        let before = parts.iter().take(played).map(|(frames, _)| frames).sum::<usize>();
+        assert_eq!((before, *last, *rest), (32000, 256, 768), "the block is cut where the song ends: {parts:?}");
+        assert!(near(playing.quarters, 31.0 * 1024.0 / 8000.0), "{playing:?}");
+        assert!(!stopped.playing && near(stopped.quarters, 4.0) && near(stopped.seconds, 4.0) && stopped.samples == 32000, "where it ended: {stopped:?}");
+        assert!((stopped.tempo - 60.0).abs() < 0.01, "at the tempo it ended at: {stopped:?}");
+        assert!(parts.iter().skip(played).all(|(_, t)| !t.playing), "it stays stopped through the tail: {parts:?}");
+    }
+}
+
 /// The stand-in that keeps, in [`CUED`], each block's length, how many notes start in it, and
 /// whether it was told the song plays.
 struct Cued;
