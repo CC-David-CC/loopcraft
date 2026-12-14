@@ -125,6 +125,18 @@ enum Drag {
     },
 }
 
+/// The primary button pressed on a note's right edge: a resize begins from it once the pointer
+/// crosses a grid line (or drags), on the notes as they were when it landed ([`View::resize_list`]).
+#[derive(Clone, Copy)]
+struct EdgePress {
+    /// Where the press landed.
+    at: Pos2,
+    /// The note it landed on, by index.
+    index: usize,
+    /// The channel and pattern it landed in.
+    within: (usize, usize),
+}
+
 /// What was picked from the note tools, by menu or by key.
 enum Pick {
     /// A command to run on the notes the tools act on.
@@ -147,13 +159,13 @@ pub(crate) struct View {
     /// The notes a resize took hold of, by index, as they were when it began.
     resizing: Vec<(usize, Note)>,
     /// The channel (by id) a resize works in and all its notes in the pattern, as they were when
-    /// it began: the indexes of [`View::resizing`] name the same notes only while these are so.
+    /// its press landed: the indexes of [`View::resizing`] name the same notes only while these are so.
     resize_list: (u32, Vec<Note>),
     /// A resize was let go of without a release (Escape, a lost keyboard, notes changed under
     /// it): the rest of that press resizes nothing.
     resize_dropped: bool,
-    /// Where the primary button went down on a note's right edge, kept until the press ends.
-    edge_press: Option<Pos2>,
+    /// A press on a note's right edge that has not become a resize yet, kept until the press ends.
+    edge_press: Option<EdgePress>,
     /// The note sounding while the pointer is held (channel, key).
     previewing: Option<(usize, u8)>,
     /// Whether the last press on the grid landed on a note.
@@ -1004,28 +1016,53 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // Held on a note's right edge, a drag across a grid line resizes however short it is: zoomed
     // out, a grid cell is narrower than a drag otherwise has to go. A resize under way is not
     // pressed again (by the drag that starts late, or by its release as a click).
-    // The press is kept from the frame it lands in, so that a release in the frame of the last
-    // move (when the pointer no longer has a press origin) still resizes.
+    // The press is taken from the frame's own events, with the notes as they are then
+    // ([`View::resize_list`]): a whole short gesture can come in one frame, after which there is no
+    // press origin, and the resize must work on the notes that were pressed. Escape, or the notes
+    // changing, before the pointer crosses a line lets go of the press, its release included.
     let resizing = matches!(app.piano.drag, Some(Drag::Resize { .. }));
-    let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
-    if ui.input(|i| i.pointer.primary_pressed()) {
-        app.piano.edge_press = origin.filter(|from| resp.contains_pointer() && note_at(*from).is_some_and(|(_, n)| on_end(*from, n)));
+    let down = ui.input(|i| i.pointer.primary_down());
+    let (press_event, released_at, escaped) = ui.input(|i| {
+        let button = |down: bool| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } if *pressed == down => Some(*pos),
+                _ => None,
+            })
+        };
+        let escaped = i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, .. }));
+        (button(true), button(false), escaped)
+    });
+    if let Some(at) = press_event {
+        let mine = !ctrl && matches!(tool, Tool::Draw | Tool::Paint | Tool::Select) && grid.contains(at) && ui.ctx().layer_id_at(at) == Some(ui.layer_id());
+        app.piano.edge_press = note_at(at).filter(|(_, n)| mine && on_end(at, n)).map(|(index, _)| EdgePress { at, index, within: (channel, pattern) });
+        if app.piano.edge_press.is_some() {
+            app.piano.resize_list = (ch.id, notes.clone());
+        }
     }
-    let pointer = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos()));
-    let edge_drag = !resizing
-        && !app.piano.resize_dropped
-        && !ctrl
-        && !alt
-        && matches!(tool, Tool::Draw | Tool::Paint | Tool::Select)
-        && (down || released)
-        && app
-            .piano
-            .edge_press
-            .zip(pointer)
-            .is_some_and(|(from, pos)| nearest(pos.x) != nearest(from.x) && note_at(from).is_some_and(|(_, n)| on_end(from, n)));
+    if let Some(press) = app.piano.edge_press.filter(|_| !resizing) {
+        let same = press.within == (channel, pattern) && app.piano.resize_list.0 == ch.id && app.piano.resize_list.1 == *notes;
+        if escaped || !same {
+            (app.piano.edge_press, app.piano.resize_dropped) = (None, true);
+        }
+    }
+    let pointer = released_at.or_else(|| resp.interact_pointer_pos()).or_else(|| ui.input(|i| i.pointer.interact_pos()));
+    let crossed = |press: &EdgePress| resp.drag_started_by(PointerButton::Primary) || pointer.is_some_and(|pos| nearest(pos.x) != nearest(press.at.x));
+    let edge_drag = !resizing && (down || released_at.is_some()) && app.piano.edge_press.as_ref().is_some_and(crossed);
+    if let Some(press) = if edge_drag { app.piano.edge_press.take() } else { None } {
+        let (i, selected) = (press.index, &mut app.piano.selected);
+        match (shift, selected.iter().position(|s| *s == i)) {
+            (true, Some(at)) => drop(selected.remove(at)),
+            (true, None) => selected.push(i),
+            (false, Some(_)) => {}
+            (false, None) => *selected = vec![i],
+        }
+        let list = &app.piano.resize_list.1;
+        app.piano.resizing = app.piano.group(i).into_iter().filter_map(|j| Some((j, list.get(j)?.clone()))).collect();
+        app.piano.drag = Some(Drag::Resize { index: i, press_origin: press.at, within: press.within });
+    }
     // A press whose resize was let go of without a release (Escape) does nothing more, its release included.
-    let primary_press = !menu_open && !resizing && !app.piano.resize_dropped && (resp.drag_started_by(PointerButton::Primary) || resp.clicked() || edge_drag);
-    let pressed_at = if edge_drag { app.piano.edge_press } else { origin.or(resp.interact_pointer_pos()) }.filter(|_| primary_press);
+    let primary_press = !menu_open && !resizing && !edge_drag && !app.piano.resize_dropped && (resp.drag_started_by(PointerButton::Primary) || resp.clicked());
+    let pressed_at = origin.or(resp.interact_pointer_pos()).filter(|_| primary_press);
     let key = app.drag_key("note");
     if let Some(origin) = pressed_at {
         let on_note = note_at(origin);
@@ -1072,7 +1109,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     (false, Some(_)) => {}
                     (false, None) => *selected = vec![i],
                 }
-                if resp.drag_started() || edge_drag {
+                if resp.drag_started() {
                     app.piano.drag = Some(if on_end(origin, n) {
                         app.piano.resizing = app.piano.group(i).into_iter().filter_map(|j| Some((j, notes.get(j)?.clone()))).collect();
                         app.piano.resize_list = (ch.id, notes.clone());
@@ -1211,8 +1248,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let live =
             session.project.channels.get(session.channel).filter(|c| c.id == *id).and_then(|_| session.project.patterns.get(session.pattern)?.notes.get(id));
         let intact = within == (channel, pattern) && (session.channel, session.pattern) == within && live.map_or(&[][..], Vec::as_slice) == list.as_slice();
-        let escaped = ui.input(|i| i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, .. })));
-        let at = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos()));
+        // Where the button was let go, when it was: the pointer can move on in the same frame.
+        let at = released_at.or_else(|| resp.interact_pointer_pos()).or_else(|| ui.input(|i| i.pointer.interact_pos()));
         match at.filter(|_| intact && !escaped && ui.input(|i| i.focused)) {
             None => {
                 app.piano.drag = None;
@@ -1232,7 +1269,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                         g.line_segment([pos2(x, top), pos2(x, top + key_h)], Stroke::new(2.0, color));
                     }
                 }
-                if moved && ui.input(|i| i.pointer.primary_released()) {
+                if moved && released_at.is_some() {
                     // One command for the whole selection: `shortest` stops each note at a grid cell.
                     if let Some((_, len)) = lengths.iter().find(|(j, _)| *j == index) {
                         app.piano.note_len = *len;
@@ -1253,13 +1290,13 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     if resp.drag_stopped() || !held {
         app.piano.drag = None;
     }
-    if !matches!(app.piano.drag, Some(Drag::Resize { .. })) {
-        app.piano.resizing.clear();
-        app.piano.resize_list = (0, Vec::new());
-    }
     // The press is over once its release has been dealt with.
     if !down {
         (app.piano.edge_press, app.piano.resize_dropped) = (None, false);
+    }
+    if !matches!(app.piano.drag, Some(Drag::Resize { .. })) && app.piano.edge_press.is_none() {
+        app.piano.resizing.clear();
+        app.piano.resize_list = (0, Vec::new());
     }
     let on_note = resp.interact_pointer_pos().filter(|_| resp.secondary_clicked()).and_then(note_at).map(|(i, _)| i);
     if let Some(i) = on_note {
@@ -1729,6 +1766,105 @@ mod tests {
         h.input_mut().events.extend([egui::Event::PointerMoved(to), button(to, false)]);
         h.run_steps(3);
         assert_eq!(notes(&h), [(0, len + 24, 60)], "moved and let go together, it still resizes");
+    }
+
+    /// A note a bar long (0..96 on key 60), zoomed out to 0.05 points per tick.
+    fn zoomed_out_note(h: &mut Harness<'_, LoopcraftApp>) {
+        h.state_mut().exec("note.add", json!({"start": 0, "key": 60, "len": 96}));
+        h.state_mut().piano.px_per_tick = 0.05;
+        h.run_steps(2);
+    }
+
+    /// Where `tick` is on key 60's row, at the zoom of the view.
+    fn at(h: &Harness<'_, LoopcraftApp>, tick: f32) -> Pos2 {
+        let p = cell(h, 0.0, 60);
+        pos2(p.x + tick * h.state().piano.px_per_tick, p.y)
+    }
+
+    fn button(pos: Pos2, pressed: bool, modifiers: Modifiers) -> egui::Event {
+        egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }
+    }
+
+    #[test]
+    fn a_short_resize_that_comes_whole_in_one_frame_resizes_only_its_note() {
+        let mut h = harness();
+        zoomed_out_note(&mut h);
+        let (from, to) = (at(&h, 70.0), at(&h, 120.0));
+        let gesture = [egui::Event::PointerMoved(from), button(from, true, Modifiers::NONE), egui::Event::PointerMoved(to), button(to, false, Modifiers::NONE)];
+        h.input_mut().events.extend(gesture);
+        h.run_steps(3);
+        assert_eq!(notes(&h), [(0, 120, 60)], "one cell longer, and no note drawn where it was let go");
+    }
+
+    #[test]
+    fn a_release_on_the_starting_line_commits_nothing_however_the_pointer_moves_on() {
+        let mut h = harness();
+        zoomed_out_note(&mut h);
+        let before = h.state().session.history().0.len();
+        // Out and back to the grid line the press was on (70 and 80 both snap to 72).
+        let path = [at(&h, 70.0), at(&h, 1200.0), at(&h, 80.0)];
+        hold_through(&mut h, &path, Modifiers::NONE);
+        // Let go there, and the pointer goes on in the same frame.
+        h.input_mut().events.extend([button(path[2], false, Modifiers::NONE), egui::Event::PointerMoved(path[1])]);
+        h.run_steps(3);
+        assert_eq!((notes(&h), h.state().session.history().0.len()), (vec![(0, 96, 60)], before));
+    }
+
+    #[test]
+    fn delete_or_escape_before_the_first_move_lets_go_of_the_press() {
+        for key_pressed in [Key::Delete, Key::Escape] {
+            let mut h = harness();
+            // Two notes the same, one over the other; the top one is selected and pressed by its edge.
+            for _ in 0..2 {
+                h.state_mut().exec("note.add", json!({"start": 0, "key": 60, "len": 96}));
+            }
+            h.run_steps(2);
+            h.state_mut().piano.selected = vec![1];
+            h.run_steps(1);
+            let (from, to) = (cell(&h, 93.0, 60), cell(&h, 192.0, 60));
+            h.event(egui::Event::PointerMoved(from));
+            h.event(button(from, true, Modifiers::NONE));
+            h.run_steps(1);
+            key(&mut h, key_pressed);
+            let survivors = if key_pressed == Key::Delete { vec![(0, 96, 60)] } else { vec![(0, 96, 60); 2] };
+            assert_eq!(notes(&h), survivors);
+            // Dragged out and let go after that: neither the note pressed nor the one under it changes.
+            drag_rest(&mut h, &[to]);
+            assert_eq!(notes(&h), survivors, "after {key_pressed:?}");
+        }
+    }
+
+    /// Moves the pointer already held through `path`, and lets go at its end.
+    fn drag_rest(h: &mut Harness<'_, LoopcraftApp>, path: &[Pos2]) {
+        for &to in path {
+            h.event(egui::Event::PointerMoved(to));
+            h.run_steps(1);
+        }
+        if let Some(&to) = path.last() {
+            release(h, to, Modifiers::NONE);
+        }
+    }
+
+    #[test]
+    fn with_alt_a_short_resize_sets_the_length_to_the_tick() {
+        let mut h = harness();
+        h.state_mut().exec("note.add", json!({"start": 0, "key": 60, "len": 96}));
+        h.run_steps(2);
+        // Two points along the edge, to a tick short of the end: far less than a drag.
+        let (from, to) = (cell(&h, 93.0, 60), cell(&h, 95.0, 60));
+        // As quick as a click: the whole gesture in one frame.
+        h.input_mut().events.extend([
+            egui::Event::ModifiersChanged(Modifiers::ALT),
+            egui::Event::PointerMoved(from),
+            button(from, true, Modifiers::ALT),
+            egui::Event::PointerMoved(to),
+            button(to, false, Modifiers::ALT),
+        ]);
+        h.run_steps(1);
+        h.input_mut().events.push(egui::Event::ModifiersChanged(Modifiers::NONE));
+        h.run_steps(2);
+        assert_eq!(notes(&h), [(0, 95, 60)], "resized freely");
+        assert!(h.state().session.view.piano.dialog.is_none(), "not taken for an Alt+click");
     }
 
     #[test]
