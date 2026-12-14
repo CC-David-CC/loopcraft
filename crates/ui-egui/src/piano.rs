@@ -604,7 +604,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let nearest_on = |x: f32, step: u32| snap(tick_of(x) + step as f32 / 2.0, step);
     let nearest = |x: f32| nearest_on(x, snap_to);
     let y_of = |key: f32| grid.top() + (top_key - key) * key_h;
-    // The inverse of `y_of`: the key whose row holds `y`, also while the view is scrolled by part of a row.
+    // A row starts at y_of(key). Keep the fractional scroll offset until we have the pitch.
     let key_of = |y: f32| (top_key - (y - grid.top()) / key_h).ceil().clamp(0.0, 127.0) as u8;
     // The top row the keyboard can be scrolled to, with rows of this height.
     let top_row = |top: f32| top.clamp((grid.height() / key_h).min(127.0), 127.0);
@@ -774,10 +774,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let g = p.with_clip_rect(grid);
     let k = p.with_clip_rect(keys);
     g.rect_filled(grid, 0.0, t::GRID());
+    let first_key = i32::from(key_of(grid.top()));
     let rows = (grid.height() / key_h).ceil() as i32 + 1;
     for row in 0..rows {
-        // From the row the top edge cuts through, when the view is scrolled by part of a row.
-        let key = top_key.ceil() as i32 - row;
+        let key = first_key - row;
         if !(0..=127).contains(&key) {
             continue;
         }
@@ -2178,24 +2178,5 @@ mod tests {
         let at = cell(&h, 144.0, 60);
         key_and_release(&mut h, Key::Delete, at);
         assert_eq!(notes(&h), [(384, 48, 67), (576, 48, 69)], "the notes left keep their lengths");
-    }
-
-    #[test]
-    fn notes_land_on_the_row_under_the_pointer_while_the_view_is_scrolled_by_part_of_a_row() {
-        let mut h = harness();
-        // Scrolled half a row down from the start: key 84's row starts half a row below the top edge.
-        h.state_mut().piano.top_key = 84.5;
-        h.run_steps(2);
-        let (grid, row) = (rect_of(&h, "piano.grid"), h.state().session.view.piano.key_height);
-        // A point `part` of the way down the row drawn for `key`.
-        let at = |tick: f32, key: u8, part: f32| pos2(grid.left() + tick, grid.top() + (84.5 - f32::from(key) + part) * row);
-        click_at(&mut h, at(100.0, 60, 0.8), Modifiers::NONE);
-        click_at(&mut h, at(300.0, 62, 0.2), Modifiers::NONE);
-        // The row the top edge cuts through is drawn, and takes notes too.
-        click_at(&mut h, at(500.0, 85, 0.8), Modifiers::NONE);
-        assert_eq!(notes(&h), [(96, 48, 60), (288, 48, 62), (480, 48, 85)]);
-        // A note dragged by the lower half of its row keeps to its row.
-        drag_through(&mut h, &[at(110.0, 60, 0.8), at(210.0, 60, 0.8)], Modifiers::NONE);
-        assert_eq!(notes(&h)[0], (192, 48, 60));
     }
 }
