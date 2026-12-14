@@ -782,33 +782,52 @@ fn hosted_plugins_are_told_where_each_part_of_a_block_actually_starts() {
 }
 
 #[test]
-fn an_export_that_ends_inside_a_block_tells_hosted_plugins_the_song_stopped_from_its_last_frame() {
+fn an_export_tells_hosted_plugins_the_song_stopped_from_its_last_frame_at_the_tempo_it_ended_at() {
     use loopcraft_project::{AutoPoint, AutomationClip, Clip, TEMPO_RANGE};
-    // A bar held at 60 BPM by a tempo clip (the project is at 120): four seconds, 32000 frames at
-    // 8 kHz, which ends 256 frames into the export's 32nd block of 1024.
+    // A bar held at 60 BPM by a tempo clip (the project is at 120; past the bar the clip has run
+    // out): four seconds. At 8 kHz that is 32000 frames, which ends 256 frames into the 32nd block
+    // of 1024 an export renders in; at 8192 Hz it is 32768, which ends with the 32nd.
     let mut p = project();
-    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 68), true);
-    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("clock", 69), false), ..EffectSlot::default() });
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 80), true);
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("clock", 81), false), ..EffectSlot::default() });
     let sixty = (60.0 - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
     p.automation.push(AutomationClip { target: Target::Tempo, points: vec![AutoPoint::at(0, sixty)], ..AutomationClip::default() });
     for (track, source) in [ClipSource::Pattern { index: 0 }, ClipSource::Automation { index: 0 }].into_iter().enumerate() {
         p.clips.push(Clip { track, start: 0, len: 4 * PPQ, offset: 0, source, muted: false, group: 0, audio: Default::default() });
     }
-    let out = render_offline(Arc::new(p), Arc::new(SampleBank::new()), 8000, PlayMode::Song, 1.0);
+    let p = Arc::new(p);
     let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
-    for uid in [68, 69] {
-        let parts = clocked(uid);
-        assert_eq!(parts.iter().map(|(frames, _)| frames).sum::<usize>(), out.frames(), "every frame, once");
-        let played = parts.iter().take_while(|(_, t)| t.playing).count();
-        let (Some((last, playing)), Some((rest, stopped))) = (played.checked_sub(1).and_then(|n| parts.get(n)), parts.get(played)) else {
-            panic!("it plays, then stops: {parts:?}");
-        };
-        let before = parts.iter().take(played).map(|(frames, _)| frames).sum::<usize>();
-        assert_eq!((before, *last, *rest), (32000, 256, 768), "the block is cut where the song ends: {parts:?}");
-        assert!(near(playing.quarters, 31.0 * 1024.0 / 8000.0), "{playing:?}");
-        assert!(!stopped.playing && near(stopped.quarters, 4.0) && near(stopped.seconds, 4.0) && stopped.samples == 32000, "where it ended: {stopped:?}");
-        assert!((stopped.tempo - 60.0).abs() < 0.01, "at the tempo it ended at: {stopped:?}");
-        assert!(parts.iter().skip(played).all(|(_, t)| !t.playing), "it stays stopped through the tail: {parts:?}");
+    for (rate, song, cut) in [(8000, 32000, Some((256, 768))), (8192, 32768, None)] {
+        // As an export renders it: once through, in blocks of 1024, on through two blocks of its tail.
+        let mut r = Renderer::new(p.clone(), Arc::new(SampleBank::new()), rate as f32);
+        r.mode = PlayMode::Song;
+        r.looping = false;
+        r.play();
+        let mut out = vec![0.0; 2 * 1024];
+        for _ in 0..34 {
+            r.render(&mut out);
+        }
+        for uid in [80, 81] {
+            let parts = clocked(uid);
+            assert_eq!(parts.iter().map(|(frames, _)| frames).sum::<usize>(), 34 * 1024, "every frame, once at {rate}");
+            let played = parts.iter().take_while(|(_, t)| t.playing).count();
+            let before = parts.iter().take(played).map(|(frames, _)| frames).sum::<usize>();
+            assert_eq!(before, song, "played to its end and no further at {rate}: {parts:?}");
+            let (Some((last, _)), Some((first, stopped))) = (played.checked_sub(1).and_then(|n| parts.get(n)), parts.get(played)) else {
+                panic!("it plays, then stops: {parts:?}");
+            };
+            if let Some(cut) = cut {
+                assert_eq!((*last, *first), cut, "the block is cut where the song ends: {parts:?}");
+            } else {
+                assert_eq!((*last, *first), (1024, 1024), "it ends with a block: {parts:?}");
+            }
+            assert!(near(stopped.quarters, 4.0) && near(stopped.seconds, 4.0) && stopped.samples == song as i64, "where it ended: {stopped:?}");
+            let tail = parts.get(played..).unwrap_or_default();
+            assert!(tail.iter().filter(|(frames, _)| *frames == 1024).count() >= 2, "whole blocks of the tail: {parts:?}");
+            for (_, t) in tail {
+                assert!(!t.playing && (t.tempo - 60.0).abs() < 0.01, "stopped through the tail, at the tempo it ended at: {t:?}");
+            }
+        }
     }
 }
 

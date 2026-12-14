@@ -451,6 +451,10 @@ pub struct Renderer {
     clock_mode: PlayMode,
     /// The block's tempo, for the transports [`Renderer::advance`] notes.
     block_tempo: f32,
+    /// The tempo a song that ran to its end (it does not loop) last played at: hosted plugins are
+    /// told it through the tail, not the tempo past the end (its last tempo clip has run out
+    /// there), until the song is played or moved again.
+    ended_tempo: Option<f32>,
     /// Block scratch of the hosted plugins: where the song is at the start of each part of the
     /// block ([`hosted::parts`]), by the frame the part starts at, as the plugins are told it, noted
     /// as the playhead passes it. A part is [`hosted::MAX_BLOCK`] frames, but for one cut short where
@@ -618,6 +622,7 @@ impl Renderer {
             clock_at: f64::NAN,
             clock_mode: PlayMode::Pattern(0),
             block_tempo: 130.0,
+            ended_tempo: None,
             // One for each part of a block the callback renders ([`hosted::MAX_BLOCK`] at most, and
             // one more where the song stops in it), and of an offline render's.
             transports: Vec::with_capacity(4),
@@ -764,6 +769,7 @@ impl Renderer {
         self.pos = tick.max(0.0);
         self.seeked = true;
         self.jump = None;
+        self.ended_tempo = None;
         // The song clock is read off the tempo map again, even when the playhead lands where it was.
         self.clock_at = f64::NAN;
         self.release_all();
@@ -790,6 +796,7 @@ impl Renderer {
         self.playing = true;
         self.seeked = true;
         self.jumped = 0;
+        self.ended_tempo = None;
         self.lead = match self.lead_in {
             LeadIn::None => None,
             LeadIn::Count => Some(f64::from(self.metre(self.pos).len)),
@@ -1671,6 +1678,15 @@ impl Renderer {
                 }
             }
         }
+        // A song that has run to its end (it stopped in the block, or stops as the next starts)
+        // keeps the tempo it ended at for what rings on after it.
+        if !self.looping
+            && self.lead.is_none()
+            && let (_, Some(end)) = self.wrap()
+            && self.pos >= end
+        {
+            self.ended_tempo = Some(self.block_tempo);
+        }
         frame
     }
 
@@ -1978,7 +1994,13 @@ impl Renderer {
             stood = self.advance(channels, frames, self.ticks_per_sample(tempo));
         }
         // The rest stands where the playhead stopped (or stood all along): a song that ends inside
-        // the block is told stopped from the frame it ends at, not from the next part on.
+        // the block is told stopped from the frame it ends at, not from the next part on, and
+        // through its tail at the tempo it ended at.
+        if !self.playing
+            && let Some(ended) = self.ended_tempo
+        {
+            self.block_tempo = ended;
+        }
         self.anchor();
         self.parts(stood, frames, 0.0);
         self.play_later(channels, self.elapsed + frames as u64);
