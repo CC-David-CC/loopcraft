@@ -296,11 +296,13 @@ fn queue_handoff(queue: &mut Vec<Handoff>, room: usize, handoff: Handoff) {
 /// of the frames, however many fall in a block. `channel`: the [`Channel::id`] of the voice's
 /// channel, whose held voices it goes to if this one is no longer held by then. `note`: the
 /// glide is to a note the channel now plays ([`Struck`]), which starts a voice of its own there
-/// if no voice of the channel is held by then.
+/// if no voice of the channel is held by then. Each slide has a nonzero ID shared by all voices
+/// it bends. A legato handoff has `slide` set to zero.
 #[derive(Clone, Copy)]
 struct Handoff {
     voice: u64,
     channel: u32,
+    slide: u64,
     at: u64,
     shift: Option<(f32, f32)>,
     glide: Option<(f32, f64)>,
@@ -559,6 +561,8 @@ pub struct Renderer {
     gates: Vec<Gate>,
     /// How many gates have been started, the last one's [`Gate::seq`].
     gate_seq: u64,
+    /// How many slides have been queued, the last one's [`Handoff::slide`].
+    slide_seq: u64,
     /// The project has an Envelope Controller (as staged: [`realtime::Basis::stage`]). Without
     /// one, no gates are kept and [`Renderer::envelopes`] does nothing.
     enveloping: bool,
@@ -742,6 +746,7 @@ impl Renderer {
             // many as there are hosted instruments' queued notes.
             gates: Vec::with_capacity(MAX_BUILT_IN_GATES + MAX_VOICES),
             gate_seq: 0,
+            slide_seq: 0,
             enveloping: false,
             clock: 0.0,
             // Room for the rack is made as the project is staged.
@@ -1048,11 +1053,8 @@ impl Renderer {
         // What its arpeggio and echoes had still to play goes with it.
         self.retain_voices(|v| v.played != played || v.delay == 0);
         self.waiting.retain(|w| w.played != played);
-        // A legato note still to take its voice over ends as it starts: should the voice be gone
-        // by then and the note start one of its own, that one is let go at once.
-        for again in self.handoffs.iter_mut().filter_map(|h| h.note.as_mut()).filter(|again| again.played == played) {
-            again.gate = again.gate.min(0.0);
-        }
+        // Cancel its pending legato notes before they can start a replacement voice.
+        self.handoffs.retain(|h| h.note.is_none_or(|again| again.played != played));
         for v in self.voices.iter_mut().filter(|v| v.played == played && v.gate.is_infinite()) {
             v.release(false);
         }
@@ -1469,7 +1471,7 @@ impl Renderer {
             let cut = if cut.is_finite() { self.elapsed + cut as u64 } else { u64::MAX };
             let again = Again { event: *e, channel: ch.id, gate, played, seed, cue: self.gate_seq, cut };
             let at = self.elapsed + at as u64;
-            let handoff = Handoff { voice: v.id, channel: ch.id, at, shift: Some((e.cutoff, e.resonance)), glide, note: Some(again) };
+            let handoff = Handoff { voice: v.id, channel: ch.id, slide: 0, at, shift: Some((e.cutoff, e.resonance)), glide, note: Some(again) };
             queue_handoff(&mut self.handoffs, MAX_HANDOFFS, handoff);
             return;
         }
@@ -1718,16 +1720,18 @@ impl Renderer {
         for &(ch, at, key, frames) in &slides {
             // Its glide waits for its frame, as a legato note's does ([`Handoff`]).
             let glide = Some((key, frames));
+            self.slide_seq = self.slide_seq.wrapping_add(1).max(1);
+            let slide = self.slide_seq;
             let mut bends = false;
             for v in self.voices.iter_mut().filter(|v| v.channel == ch && v.held_at(at)) {
-                let handoff = Handoff { voice: v.id, channel: v.channel_id, at: self.elapsed + at as u64, shift: None, glide, note: None };
+                let handoff = Handoff { voice: v.id, channel: v.channel_id, slide, at: self.elapsed + at as u64, shift: None, glide, note: None };
                 queue_handoff(&mut self.handoffs, MAX_HANDOFFS, handoff);
                 bends = true;
             }
             // With none held now, it waits all the same: a legato note there may start a voice
             // of its own for it to bend ([`Renderer::taken_at`]).
             if !bends && let Some(channel) = channels.get(ch).map(|c| c.id) {
-                let handoff = Handoff { voice: u64::MAX, channel, at: self.elapsed + at as u64, shift: None, glide, note: None };
+                let handoff = Handoff { voice: u64::MAX, channel, slide, at: self.elapsed + at as u64, shift: None, glide, note: None };
                 queue_handoff(&mut self.handoffs, MAX_HANDOFFS, handoff);
             }
         }
@@ -2173,7 +2177,7 @@ impl Renderer {
                 let (id, frames) = (v.id, self.handoffs.partition_point(|s| s.at < h.at)..self.handoffs.partition_point(|s| s.at <= h.at));
                 let mut moved = false;
                 for s in self.handoffs.get_mut(frames).unwrap_or_default() {
-                    if s.voice == h.voice && s.note.is_none() && s.glide.is_some() {
+                    if s.voice == h.voice && s.slide != 0 {
                         s.voice = id;
                         moved = true;
                     }
@@ -2206,14 +2210,12 @@ impl Renderer {
         }
         for i in from..to {
             let Some(h) = self.handoffs.get(i).copied() else { break };
-            // (A legato note that started a voice of its own has nothing left to hand over.)
-            let slide = |s: &Handoff| s.note.is_none() && s.glide.is_some();
-            if !slide(&h) || self.voices.iter().any(|v| v.id == h.voice && v.held_at(at)) {
+            if h.slide == 0 || self.voices.iter().any(|v| v.id == h.voice && v.held_at(at)) {
                 continue;
             }
             let slides = self.handoffs.get(from..to).unwrap_or_default();
             // (A voice this slide was queued for already; another slide there bends it all the same.)
-            let bent = |id: u64| slides.iter().any(|s| slide(s) && s.glide == h.glide && s.voice == id);
+            let bent = |id: u64| slides.iter().any(|s| s.slide == h.slide && s.voice == id);
             let held = |v: &&Voice| v.channel_id == h.channel && v.held_at(at) && !bent(v.id);
             let voice = self.voices.iter().rfind(held).map_or(u64::MAX, |v| v.id);
             if let Some(h) = self.handoffs.get_mut(i) {
