@@ -203,6 +203,9 @@ struct HostData {
     resize: Mutex<Option<(u32, u32)>>,
     /// Its editor was closed from its side (`gui.closed`), as the user closed a floating one.
     closed: AtomicBool,
+    /// And the plugin destroyed it itself (`was_destroyed`): it is only acknowledged with
+    /// `destroy`, never hidden.
+    destroyed: AtomicBool,
 }
 
 static HOST_NAME: &CStr = c"LoopCraft";
@@ -278,11 +281,15 @@ unsafe extern "C" fn gui_yes(_host: *const clap_host) -> bool {
     true
 }
 
-/// The editor was closed from its side: it is taken down on the main thread's next idle, which
-/// also acknowledges a destroyed one (CLAP: the host calls `destroy` then).
-unsafe extern "C" fn gui_closed(host: *const clap_host, _destroyed: bool) {
+/// The editor was closed from its side: it is taken down on the main thread's next idle. One the
+/// plugin destroyed itself is only acknowledged there, with `destroy` (CLAP: `was_destroyed`).
+unsafe extern "C" fn gui_closed(host: *const clap_host, destroyed: bool) {
     // SAFETY: the plugin calls back with the host it was given.
-    unsafe { data(host) }.closed.store(true, Ordering::Release);
+    let data = unsafe { data(host) };
+    if destroyed {
+        data.destroyed.store(true, Ordering::Release);
+    }
+    data.closed.store(true, Ordering::Release);
     crate::wake();
 }
 
@@ -571,8 +578,8 @@ impl Instance {
         // editor until it is destroyed.
         if self.floating.load(Ordering::Acquire) && !self.data.closed.load(Ordering::Acquire) {
             // SAFETY: its own editor extension, on the main thread, while the editor exists.
-            self.call(|plugin| unsafe { (*gui).show.map(|f| f(plugin)) })?;
-            return Ok(());
+            let shown = self.call(|plugin| unsafe { (*gui).show.is_some_and(|f| f(plugin)) })?;
+            return if shown { Ok(()) } else { Err(format!("{} would not show its editor", self.name)) };
         }
         self.close_editor();
         self.data.closed.store(false, Ordering::Release);
@@ -638,10 +645,15 @@ impl Instance {
         if window.is_none() && !floating {
             return;
         }
+        // One the plugin destroyed itself is not hidden: its resources are gone.
+        let destroyed = self.data.destroyed.swap(false, Ordering::AcqRel);
         let gui = self.gui;
-        // SAFETY: its own editor extension, on the main thread, while the editor exists.
+        // SAFETY: its own editor extension, on the main thread, while the editor exists (or to
+        // acknowledge one the plugin destroyed).
         let _ = self.call(|plugin| unsafe {
-            (*gui).hide.map(|f| f(plugin));
+            if !destroyed {
+                (*gui).hide.map(|f| f(plugin));
+            }
             (*gui).destroy.inspect(|f| f(plugin));
         });
     }

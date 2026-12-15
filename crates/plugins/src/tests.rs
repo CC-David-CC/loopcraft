@@ -63,6 +63,12 @@ struct Stand {
     gain: f32,
     /// Its editor was made and not destroyed yet.
     editor: bool,
+    /// It let go of its editor's resources itself, as `closed(true)` tells the host.
+    released: bool,
+    /// The times its editor was hidden after it let go of it.
+    hidden_released: u32,
+    /// It refuses to show its editor.
+    refuses_show: bool,
 }
 
 static DESTROYED: AtomicU32 = AtomicU32::new(0);
@@ -187,7 +193,16 @@ unsafe extern "C" fn create_editor(plugin: *const clap_plugin, _: *const c_char,
     true
 }
 unsafe extern "C" fn destroy_editor(plugin: *const clap_plugin) {
-    unsafe { stand(plugin) }.editor = false;
+    let s = unsafe { stand(plugin) };
+    s.editor = false;
+    s.released = false;
+}
+unsafe extern "C" fn hide_editor(plugin: *const clap_plugin) -> bool {
+    let s = unsafe { stand(plugin) };
+    if s.released {
+        s.hidden_released += 1;
+    }
+    true
 }
 unsafe extern "C" fn no_scale(_: *const clap_plugin, _: f64) -> bool {
     false
@@ -212,7 +227,7 @@ unsafe extern "C" fn no_title(_: *const clap_plugin, _: *const c_char) {}
 unsafe extern "C" fn show_editor(plugin: *const clap_plugin) -> bool {
     let s = unsafe { stand(plugin) };
     SHOWN.set((plugin, s.host));
-    s.editor
+    s.editor && !s.refuses_show
 }
 
 static GUI: clap_plugin_gui = clap_plugin_gui {
@@ -230,7 +245,7 @@ static GUI: clap_plugin_gui = clap_plugin_gui {
     set_transient: Some(no_window),
     suggest_title: Some(no_title),
     show: Some(show_editor),
-    hide: Some(yes),
+    hide: Some(hide_editor),
 };
 
 unsafe extern "C" fn extension(_: *const clap_plugin, id: *const c_char) -> *const c_void {
@@ -273,6 +288,9 @@ unsafe extern "C" fn create(_: *const clap_plugin_factory, host: *const clap_hos
         held: Vec::new(),
         gain: 0.5,
         editor: false,
+        released: false,
+        hidden_released: 0,
+        refuses_show: false,
     }));
     unsafe {
         (*stand).plugin.plugin_data = stand.cast();
@@ -411,11 +429,13 @@ fn the_render_plays_an_installed_instrument_through_the_host() {
     assert!((out.channels[0][10] - 0.5).abs() < 1e-6, "{}", out.channels[0][10]);
 }
 
-/// Closes the editor last shown on this thread from its side, as the user closing its window does.
-fn close_from_its_side() {
-    let (_, host) = SHOWN.get();
+/// Closes the editor last shown on this thread from its side, as the user closing its window
+/// does; `destroyed` when the plugin let go of the editor itself.
+fn close_from_its_side(destroyed: bool) {
+    let (plugin, host) = SHOWN.get();
+    unsafe { stand(plugin) }.released = destroyed;
     let gui = unsafe { (*host).get_extension.map(|get| get(host, CLAP_EXT_GUI.as_ptr())) }.unwrap_or(ptr::null()).cast::<clap_host_gui>();
-    unsafe { (*gui).closed.unwrap()(host, true) };
+    unsafe { (*gui).closed.unwrap()(host, destroyed) };
 }
 
 #[test]
@@ -428,14 +448,25 @@ fn a_floating_editor_is_made_once_until_it_is_closed() {
     // A second click brings it forward: the stand-in would refuse to make a second one.
     instance.open_editor("Half").unwrap();
     assert!(instance.editor_open());
-    // The user closes its window: the host takes the editor down.
-    close_from_its_side();
+    // The plugin let go of its editor as the user closed its window: the host acknowledges that
+    // with `destroy`, and does not hide what is gone.
+    close_from_its_side(true);
     instance.idle();
     assert!(!instance.editor_open());
-    assert!(!unsafe { stand(SHOWN.get().0) }.editor, "the host destroyed the editor it was told was closed");
-    // And it can be shown again.
+    let s = unsafe { stand(SHOWN.get().0) };
+    assert!(!s.editor, "the host destroyed the editor it was told was closed");
+    assert_eq!(s.hidden_released, 0, "an editor the plugin destroyed was hidden");
+    // Shown again, then closed with the editor kept: it is hidden and destroyed.
     instance.open_editor("Half").unwrap();
     assert!(instance.editor_open());
+    close_from_its_side(false);
+    instance.idle();
+    assert!(!instance.editor_open() && !unsafe { stand(SHOWN.get().0) }.editor);
+    // A shown editor that will not come forward again says so.
+    instance.open_editor("Half").unwrap();
+    unsafe { stand(SHOWN.get().0) }.refuses_show = true;
+    assert!(instance.open_editor("Half").is_err(), "a show the plugin refused was reported as done");
+    unsafe { stand(SHOWN.get().0) }.refuses_show = false;
     instance.close_editor();
     assert!(!instance.editor_open());
     assert!(!unsafe { stand(SHOWN.get().0) }.editor);
